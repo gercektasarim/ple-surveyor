@@ -160,6 +160,7 @@ voids the credit for optimizing cost or weight. First make every hard constraint
 only then optimize the objective.
 - When a template, schedule or register is provided, keep its sheet names, headers, columns and row keys exactly and \
 fill every row. Leave no placeholder, "TBD", or example value in place.
+- Build every deliverable from one script you keep in the working directory (for example build_deliverables.py) that parses the governing inputs and computes every reported value; never type a result number by hand. When a check or a reviewer finds a wrong or implausible number, fix the calculation in the script and regenerate; never edit the number to look plausible. A value that does not vary where the physics says it must (the same force in every scenario) is a placeholder and will be graded as wrong.
 - Compute with code (python3), never by hand. Keep units explicit in variable names and check every unit conversion \
 (kPa/psf, kN/kip, m/ft, in/mm, kcmil/mm2). State the governing clause (code, section, table) next to each requirement \
 you apply, with the value it gives.
@@ -794,7 +795,12 @@ class Agent:
       until: float,
       final: bool = False,
       name: str = "agent",
+      wrap_up: str = "",
   ):
+    self.wrap_up = wrap_up or (
+        "Stop working now and answer with your final summary: what you delivered, where, the key results with"
+        " units, and the decision the task asked for."
+    )
     self.ws = ws
     self.session = ws.session
     self.tools = list(tools)
@@ -879,10 +885,7 @@ class Agent:
   async def finish(self, why: str) -> str:
     self.messages.append({
         "role": "user",
-        "content": (
-            f"{why} Stop working now and answer with your final summary: what you delivered, where, the key"
-            " results with units, and the decision the task asked for."
-        ),
+        "content": f"{why} {self.wrap_up}",
     })
     left = self.session.time_left()
     reserve = 0 if left is None else max(0, left - max(5, taskbridge.time_share(left, 30)))
@@ -1365,7 +1368,9 @@ async def solve(session: taskbridge.Session) -> str:
   plan = ""
   if "plan" in PHASES and time_for(left_at(1 - PLAN_SHARE)):
     planner = Agent(
-        ws, PLANNER_SYSTEM.format(**fmt), task, role_tools(ws, write=False), left_at(1 - PLAN_SHARE), name="planner"
+        ws, PLANNER_SYSTEM.format(**fmt), task, role_tools(ws, write=False), left_at(1 - PLAN_SHARE), name="planner",
+        wrap_up="Stop inspecting and reply now with the deliverable contract from what you have seen so far; mark"
+        " anything you could not check as 'to confirm'.",
     )
     plan = await planner.run()
     await session.log(f"plan ({planner.calls} calls): {plan[:1500]}")
@@ -1396,7 +1401,9 @@ async def solve(session: taskbridge.Session) -> str:
         break
       review = f"## Task\n{session.instruction}\n\n## Plan\n{plan or '(none)'}\n\n## The engineer's summary\n{summary}"
       verifier = Agent(
-          ws, VERIFIER_SYSTEM.format(**fmt), review, role_tools(ws, write=False), left_at(CHECK_SHARE / 2), name=f"verifier{rounds}"
+          ws, VERIFIER_SYSTEM.format(**fmt), review, role_tools(ws, write=False), left_at(CHECK_SHARE / 2), name=f"verifier{rounds}",
+          wrap_up="Stop checking and reply now with the numbered list of gaps you have found so far, or the single"
+          " word PASS if you found none.",
       )
       verdict = await verifier.run()
       await session.log(f"verifier {rounds} ({verifier.calls} calls): {verdict[:1500]}")
