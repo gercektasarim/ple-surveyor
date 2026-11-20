@@ -637,7 +637,8 @@ class Workspace:
     self.tools_path: str | None = None
     self.deliverable_paths: list[str] = []
     self.vision = VISION != "off"
-    self.usage_calls = 0
+    # endpoint quirks learned from 400 responses, shared by every role so each is paid for once
+    self.quirks: dict[str, Any] = {}
 
   async def setup(self) -> None:
     await self.connect_mcp()
@@ -804,9 +805,11 @@ class Agent:
     self.output_ceiling = int(os.environ.get("MAX_OUTPUT_TOKENS", "32000"))
     self.context_window: int | None = None
     self.max_output = self.output_ceiling
-    self.token_limit = "max_completion_tokens"
-    self.effort = {"reasoning_effort": EFFORT}
-    self.responses = MODEL.lower().startswith(RESPONSES_MODELS)
+    self.token_limit = ws.quirks.get("token_limit", "max_completion_tokens")
+    self.effort = ws.quirks.get("effort", {"reasoning_effort": EFFORT})
+    self.responses = ws.quirks.get("responses", MODEL.lower().startswith(RESPONSES_MODELS))
+    self.output_ceiling = min(self.output_ceiling, ws.quirks.get("output_ceiling", self.output_ceiling))
+    self.max_output = self.output_ceiling
     self.pending_images: list[dict[str, Any]] = []
     self.calls = 0
 
@@ -954,19 +957,19 @@ class Agent:
   def use_responses(self, error: str) -> bool:
     if self.responses or not RESPONSES_ONLY.search(error):
       return False
-    self.responses = True
+    self.responses = self.ws.quirks["responses"] = True
     return True
 
   def use_max_tokens(self, error: str) -> bool:
     if self.token_limit != "max_completion_tokens" or "max_completion_tokens" not in error or not UNSUPPORTED.search(error):
       return False
-    self.token_limit = "max_tokens"
+    self.token_limit = self.ws.quirks["token_limit"] = "max_tokens"
     return True
 
   def drop_effort(self, error: str) -> bool:
     if not self.effort or not re.search(r"reasoning[._]effort", error):
       return False
-    self.effort = {}
+    self.effort = self.ws.quirks["effort"] = {}
     return True
 
   def shrink_output(self, error: str) -> bool:
@@ -989,7 +992,7 @@ class Agent:
       return False
     if new >= self.max_output or new < MIN_OUTPUT:
       return False
-    self.output_ceiling = new
+    self.output_ceiling = self.ws.quirks["output_ceiling"] = new
     return True
 
   def learn_context(self, error: str) -> bool:
