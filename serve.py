@@ -165,6 +165,10 @@ fill every row. Leave no placeholder, "TBD", or example value in place.
 you apply, with the value it gives.
 - Read the whole workspace before deciding: superseded files, revision letters, dates, and correspondence often change \
 the governing inputs. Use the latest revision unless the task says otherwise, and say which one you used.
+- When the task asks for a constraint or requirements register, it is graded as strictly as the design: a requirement counts only if the design satisfies it AND its governing clause (document, section, value) is listed. Enter every requirement you applied, one row each, citing only clauses you actually opened in the project files; do not pad the register with guesses.
+- Never leave a placeholder or text ("TBD", "N/A", "see calc") in a numeric column: one such cell can void the file.
+- Report what the records actually show, including negative findings: "not verified", "no record on file", "cannot issue", "does not comply" are valid engineering answers when the evidence says so. Do not assume a missing record exists, and do not soften a failed check.
+- State key figures as exact numbers with units, computed from the governing inputs, not rounded estimates.
 - For documents (memos, narratives), answer every question the task asks explicitly, with numbers, and state the \
 decision (accept / reject / can issue on date X / cannot because ...) in the first paragraph."""
 
