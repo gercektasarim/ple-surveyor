@@ -167,6 +167,7 @@ ASSURE_REPORT = os.environ.get("ASSURE_REPORT", "log")  # log | final: also appe
 RESEARCH_TOKENS = int(os.environ.get("RESEARCH_TOKENS", "150000"))  # per ask_researcher call
 RESEARCH_CALLS = int(os.environ.get("RESEARCH_CALLS", "12"))
 INDEX_SECONDS = int(os.environ.get("INDEX_SECONDS", "240"))
+SPEC_MIN_SEC = 180  # the specification call may use at least this long
 EXTRA_ROOTS = ("/filesystem",)  # input trees outside the working directory that some tasks use
 IMAGE_MAX_SIDE = 1568  # pixels; larger drawings are downscaled before they are sent
 IMAGE_MAX_BYTES = 4_000_000
@@ -1634,8 +1635,14 @@ async def solve(session: taskbridge.Session) -> str:
     await session.log(f"index: {note[:600]}")
     await metric(session, phase="index", ok=ws.indexed, seconds=round(time.monotonic() - t0))
   spec = None
-  if "spec" in PHASES and time_for(left_at(1 - PLAN_SHARE / 2), tokens_at(1 - PLAN_SHARE / 2), 60, 15000):
-    spec = await make_spec(ws, task, left_at(1 - PLAN_SHARE / 2), tokens_at(1 - PLAN_SHARE / 2))
+  # the specification is one cheap call: it gets its share of the clock, but never less than SPEC_MIN_SEC, so a
+  # slow survey or index on a short clock does not skip it
+  left_now = session.time_left()
+  spec_until = left_at(1 - PLAN_SHARE / 2) if left_now is None else min(
+      left_at(1 - PLAN_SHARE / 2), max(finish_margin, left_now - SPEC_MIN_SEC))
+  spec_tokens = tokens_at(1 - PLAN_SHARE / 2)
+  if "spec" in PHASES and time_for(spec_until, spec_tokens, 60, 15000):
+    spec = await make_spec(ws, task, spec_until, spec_tokens)
     ws.spec = spec
     await session.log(engine.render_spec(spec)[:3000])
 
