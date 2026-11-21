@@ -1,0 +1,652 @@
+# Copyright 2026 Turker Aktas. Licensed under the Apache License, Version 2.0.
+"""Pure decision logic of the ple-surveyor harness: no model calls, no I/O, unit-testable.
+
+serve.py runs the conversation; this module decides what goes into it and how its answers are read:
+
+  P1  task specification     SPEC_SYSTEM, parse_spec(), merge_survey_paths(), render_spec()
+  P2  context pack           score_item(), select_context(), render_pack(); CONTEXT_CHECK_NOTE
+  P3  strategy and plan      choose_route(), method_notes(), STEPS_NOTE, parse_steps(), render_steps()
+  P4  per-role model use     role_settings()
+  P5  evidence verdicts      CRITERIA_NOTE, parse_criteria(), criteria_gaps()
+  P5b engineering assurance  ASSURE_DESIGN_SYSTEM, ASSURE_FINAL_HEAD + ASSURE_FORMAT, parse_assurance(), decide(), render_assurance()
+  P8  researcher role        RESEARCHER_SYSTEM
+
+Everything here is generic: decisions come from the task text, the workspace and the model's own outputs,
+never from a task's identity.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import math
+import os
+import re
+from typing import Any
+
+STATUSES = ("PASS", "PARTIAL", "FAIL", "INCONCLUSIVE")
+
+# ---------------------------------------------------------------------------- JSON from model text
+
+
+def parse_json_block(text: str) -> Any:
+  """The last JSON object or array in a reply: a ```json fence first, else the outermost {...} or [...]."""
+  if not text:
+    return None
+  fences = re.findall(r"```(?:json)?\s*\n(.*?)```", text, re.S)
+  for body in reversed(fences):
+    try:
+      return json.loads(body)
+    except ValueError:
+      continue
+  for opener, closer in (("{", "}"), ("[", "]")):
+    start, end = text.find(opener), text.rfind(closer)
+    while start != -1 and end > start:
+      try:
+        return json.loads(text[start:end + 1])
+      except ValueError:
+        start = text.find(opener, start + 1)
+  return None
+
+
+def _text(v: Any, limit: int = 600) -> str:
+  return re.sub(r"\s+", " ", str(v if v is not None else "")).strip()[:limit]
+
+
+def _level(v: Any) -> str:
+  v = _text(v, 20).lower()
+  return v if v in ("low", "medium", "high") else "medium"
+
+
+# ---------------------------------------------------------------------------- P1 task specification
+
+SPEC_SYSTEM = """You turn an engineering task into a machine-readable specification. You get the task text and an \
+inventory of the workspace. Do not solve the task. Reply with one JSON object and nothing else:
+
+{"objective": "one sentence",
+ "decision_asked": "the decision or answer the task asks for, or empty",
+ "deliverables": [{"path": "exact path from the task", "format": "docx|xlsx|zip|pdf|py|ifc|dxf|csv|md|json|...",
+                   "must_contain": ["sections, sheets, columns, fields or files the task requires"],
+                   "template": "path of a template to preserve, or empty"}],
+ "constraints": [{"id": "C1", "text": "requirement in the task's words", "hard": true,
+                  "value": "number with unit, or empty", "source": "where the task says it governs, or empty"}],
+ "acceptance": [{"id": "A1", "text": "a checkable statement the finished work must make true",
+                 "check": "how to check it: file opens, value within X, section present, ..."}],
+ "inputs": ["files or folders the task names as inputs"],
+ "unknowns": ["what the task leaves open and must be found in the files or stated as an assumption"],
+ "key_terms": ["5-15 short search phrases for the governing information: codes, item numbers, quantities"],
+ "risk": "low|medium|high", "complexity": "low|medium|high", "ambiguity": "low|medium|high"}
+
+Hard constraints are safety, code minimums, capacities, clearances, deadlines, formats and paths: anything whose \
+failure voids the work. Copy paths exactly. List every deliverable the task names, and only those."""
+
+
+@dataclasses.dataclass
+class Spec:
+  objective: str = ""
+  decision_asked: str = ""
+  deliverables: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+  constraints: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+  acceptance: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+  inputs: list[str] = dataclasses.field(default_factory=list)
+  unknowns: list[str] = dataclasses.field(default_factory=list)
+  key_terms: list[str] = dataclasses.field(default_factory=list)
+  risk: str = "medium"
+  complexity: str = "medium"
+  ambiguity: str = "medium"
+  parsed: bool = False  # False: the model's reply was not usable and this spec comes from the survey alone
+
+  @property
+  def hard_constraints(self) -> list[dict[str, Any]]:
+    return [c for c in self.constraints if c.get("hard", True)]
+
+  def as_dict(self) -> dict[str, Any]:
+    return dataclasses.asdict(self)
+
+
+def parse_spec(text: str) -> Spec:
+  data = parse_json_block(text)
+  if not isinstance(data, dict):
+    return Spec()
+  spec = Spec(parsed=True)
+  spec.objective = _text(data.get("objective"), 400)
+  spec.decision_asked = _text(data.get("decision_asked"), 400)
+  for d in data.get("deliverables") or []:
+    if isinstance(d, str):
+      d = {"path": d}
+    if isinstance(d, dict) and _text(d.get("path")):
+      spec.deliverables.append({
+          "path": _text(d.get("path"), 300),
+          "format": _text(d.get("format"), 20).lower() or ext_of(_text(d.get("path"))),
+          "must_contain": [_text(x, 200) for x in (d.get("must_contain") or []) if _text(x)][:25],
+          "template": _text(d.get("template"), 300),
+      })
+  for i, c in enumerate(data.get("constraints") or [], 1):
+    if isinstance(c, str):
+      c = {"text": c}
+    if isinstance(c, dict) and _text(c.get("text")):
+      hard = c.get("hard", True)
+      spec.constraints.append({
+          "id": _text(c.get("id"), 12) or f"C{i}", "text": _text(c.get("text"), 400),
+          "hard": hard if isinstance(hard, bool) else str(hard).lower() not in ("false", "no", "0"),
+          "value": _text(c.get("value"), 80), "source": _text(c.get("source"), 200),
+      })
+  for i, a in enumerate(data.get("acceptance") or [], 1):
+    if isinstance(a, str):
+      a = {"text": a}
+    if isinstance(a, dict) and _text(a.get("text")):
+      spec.acceptance.append({"id": _text(a.get("id"), 12) or f"A{i}", "text": _text(a.get("text"), 400),
+                              "check": _text(a.get("check"), 300)})
+  spec.inputs = [_text(x, 300) for x in (data.get("inputs") or []) if _text(x)][:40]
+  spec.unknowns = [_text(x, 300) for x in (data.get("unknowns") or []) if _text(x)][:20]
+  spec.key_terms = [_text(x, 80) for x in (data.get("key_terms") or []) if _text(x)][:20]
+  spec.risk, spec.complexity, spec.ambiguity = (_level(data.get(k)) for k in ("risk", "complexity", "ambiguity"))
+  return spec
+
+
+def ext_of(path: str) -> str:
+  base = path.rstrip("/").rsplit("/", 1)[-1]
+  return base.rsplit(".", 1)[-1].lower() if "." in base else ("dir" if path.endswith("/") else "")
+
+
+def merge_survey_paths(spec: Spec, survey_paths: list[str]) -> list[str]:
+  """Adds deliverable paths the deterministic survey found in the task text but the model left out."""
+  have = {d["path"].rstrip("/") for d in spec.deliverables}
+  added = []
+  for p in survey_paths:
+    if p.rstrip("/") not in have and not any(h.startswith(p.rstrip("/") + "/") for h in have):
+      spec.deliverables.append({"path": p, "format": ext_of(p) or "dir", "must_contain": [], "template": ""})
+      added.append(p)
+  return added
+
+
+def render_spec(spec: Spec) -> str:
+  lines = ["## Task specification (extracted by the harness; correct it where the files show otherwise)"]
+  if spec.objective:
+    lines.append(f"Objective: {spec.objective}")
+  if spec.decision_asked:
+    lines.append(f"Decision asked: {spec.decision_asked}")
+  if spec.deliverables:
+    lines.append("Deliverables:")
+    for d in spec.deliverables:
+      extra = f"; must contain: {'; '.join(d['must_contain'])}" if d.get("must_contain") else ""
+      tmpl = f"; preserve template {d['template']}" if d.get("template") else ""
+      lines.append(f"- {d['path']} ({d.get('format') or '?'}){extra}{tmpl}")
+  if spec.constraints:
+    lines.append("Constraints (H = hard gate):")
+    for c in spec.constraints:
+      val = f" [{c['value']}]" if c.get("value") else ""
+      src = f" (source: {c['source']})" if c.get("source") else ""
+      lines.append(f"- {c['id']}{' H' if c.get('hard') else ''}: {c['text']}{val}{src}")
+  if spec.acceptance:
+    lines.append("Acceptance criteria:")
+    lines += [f"- {a['id']}: {a['text']}" + (f" (check: {a['check']})" if a.get("check") else "") for a in spec.acceptance]
+  if spec.unknowns:
+    lines.append("Open points to settle from the files, or to state as assumptions:")
+    lines += [f"- {u}" for u in spec.unknowns]
+  return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------- P2 context check and pack
+
+CONTEXT_CHECK_NOTE = """## Context check (deterministic, before you started)
+{report}
+
+How to use it: a document family with several revisions is governed by its latest revision unless the task names \
+another; say which one you used. A "possible conflict" is a lead, not a fact: open both sources and decide. A file \
+the task names but the workspace lacks is a missing input: do not invent its content; state the gap and the \
+assumption you make instead.
+Keep an assumption register as you work: every value you could not find in the files, with the value you used and \
+why. Put it where the deliverable has room for notes or assumptions (a memo's assumptions paragraph, a report's \
+notes section); never add sheets, columns or files a template or the task does not ask for. List the assumptions \
+again in your final summary."""
+
+DEFAULT_WEIGHTS = {"rel": 1.0, "conf": 0.4, "fresh": 0.4, "imp": 0.6, "noise": 0.6}
+
+
+def parse_weights(text: str | None) -> dict[str, float]:
+  w = dict(DEFAULT_WEIGHTS)
+  for part in (text or "").split(","):
+    if "=" in part:
+      k, v = part.split("=", 1)
+      try:
+        if k.strip() in w:
+          w[k.strip()] = float(v)
+      except ValueError:
+        pass
+  return w
+
+
+def noise_of(text: str) -> float:
+  """0 (clean prose or data) .. 1 (separators, boilerplate, near-empty)."""
+  if not text.strip():
+    return 1.0
+  alnum = sum(ch.isalnum() for ch in text)
+  junk = 1 - alnum / max(1, len(text))
+  short = 1.0 if len(text) < 80 else 0.0
+  repeated = 1 - len(set(text.split())) / max(1, len(text.split()))
+  return max(0.0, min(1.0, 0.5 * max(0.0, junk - 0.3) / 0.7 + 0.3 * short + 0.4 * max(0.0, repeated - 0.5)))
+
+
+def score_item(item: dict[str, Any], w: dict[str, float]) -> float:
+  """Context Score = rel*Wr + conf*Wc + fresh*Wf + imp*Wi - noise*Wn, every factor in 0..1.
+
+  item: relevance (normalised retrieval score), confidence (document status), freshness (revision rank),
+  importance (weight of the query that found it), and text (for noise)."""
+  noise = item.get("noise")
+  if noise is None:
+    noise = noise_of(item.get("text", ""))
+  return (w["rel"] * float(item.get("relevance", 0)) + w["conf"] * float(item.get("confidence", 0.7))
+          + w["fresh"] * float(item.get("freshness", 0.7)) + w["imp"] * float(item.get("importance", 0.5))
+          - w["noise"] * float(noise))
+
+
+def _shingles(text: str) -> set[str]:
+  words = re.findall(r"\w+", text.lower())
+  return {" ".join(words[i:i + 4]) for i in range(max(1, len(words) - 3))}
+
+
+def select_context(items: list[dict[str, Any]], budget_tokens: int, w: dict[str, float] | None = None,
+                   dup_threshold: float = 0.7, min_relevance: float = 0.15,
+                   max_noise: float = 0.75) -> list[dict[str, Any]]:
+  """Greedy selection under a token budget: best score first, near-duplicates dropped (4-word shingle Jaccard).
+
+  Items below `min_relevance` or above `max_noise` are dropped whatever their other factors.
+  Returned in position-aware order: the best item first, the second best last, the rest in between, so the
+  strongest evidence sits where long-context models attend most."""
+  w = w or DEFAULT_WEIGHTS
+  ranked = sorted(items, key=lambda it: score_item(it, w), reverse=True)
+  chosen, used, seen = [], 0, []
+  for it in ranked:
+    noise = it.get("noise", noise_of(it.get("text", "")))
+    if score_item(it, w) <= 0 or float(it.get("relevance", 0)) < min_relevance or noise > max_noise:
+      continue  # good metadata never rescues an irrelevant or junk passage
+    cost = max(1, len(it.get("text", "")) // 4 + 30)
+    if used + cost > budget_tokens:
+      continue
+    sh = _shingles(it.get("text", ""))
+    if any(len(sh & s) / max(1, len(sh | s)) >= dup_threshold for s in seen):
+      continue
+    chosen.append({**it, "score": round(score_item(it, w), 3)})
+    seen.append(sh)
+    used += cost
+  if len(chosen) > 2:
+    chosen = [chosen[0]] + chosen[2:] + [chosen[1]]
+  return chosen
+
+
+def render_pack(items: list[dict[str, Any]]) -> str:
+  if not items:
+    return ""
+  parts = ["## Context pack (passages the harness retrieved for the constraints and criteria above; each shows its"
+           " source: open the source before you rely on a number)"]
+  for it in items:
+    meta = [it.get("path", "?")]
+    if it.get("loc"):
+      meta.append(it["loc"])
+    if it.get("revision"):
+      meta.append(f"rev {it['revision']}")
+    if it.get("status"):
+      meta.append(it["status"])
+    parts.append(f"[{' | '.join(meta)} | for: {it.get('query', '')[:60]} | score {it.get('score', 0)}]\n"
+                 f"{it.get('text', '').strip()}")
+  return "\n\n".join(parts)
+
+
+def pack_queries(spec: Spec) -> list[tuple[str, float]]:
+  """(query, importance): hard constraints first, then acceptance criteria, unknowns and key terms."""
+  qs: list[tuple[str, float]] = []
+  for c in spec.constraints:
+    qs.append((f"{c['text']} {c.get('value', '')}".strip(), 1.0 if c.get("hard") else 0.6))
+  for a in spec.acceptance:
+    qs.append((a["text"], 0.8))
+  for u in spec.unknowns:
+    qs.append((u, 0.7))
+  for t in spec.key_terms:
+    qs.append((t, 0.6))
+  seen, out = set(), []
+  for q, imp in qs:
+    k = q.lower()[:120]
+    if k not in seen:
+      seen.add(k)
+      out.append((q[:300], imp))
+  return out[:30]
+
+
+# ---------------------------------------------------------------------------- P3 strategy and plan
+
+
+@dataclasses.dataclass
+class Route:
+  name: str  # light | standard | deep
+  plan: bool
+  verify_rounds: int
+  assure: bool
+  score: float
+  why: str
+
+
+def choose_route(spec: Spec, n_files: int, override: str = "auto", max_rounds: int = 2) -> Route:
+  """Lightweight path for small, clear tasks; deep path for large, risky or ambiguous ones.
+
+  The score counts what makes a task hard to get right: deliverables, hard constraints, acceptance criteria,
+  open points, workspace size, and the model's own risk/ambiguity reading."""
+  lv = {"low": 0, "medium": 1, "high": 2}
+  s = (1.0 * len(spec.deliverables) + 0.5 * len(spec.hard_constraints) + 0.25 * len(spec.acceptance)
+       + 0.5 * len(spec.unknowns) + (2 if n_files > 60 else 1 if n_files > 15 else 0)
+       + 1.5 * lv[spec.risk] + 1.0 * lv[spec.ambiguity] + 1.0 * lv[spec.complexity])
+  name = override if override in ("light", "standard", "deep") else (
+      "light" if s < 5 and spec.risk != "high" else "deep" if s >= 12 or spec.risk == "high" else "standard")
+  if not spec.parsed and override not in ("light", "standard", "deep"):
+    name = "standard"  # no reliable reading of the task: do not take the lightweight path
+  route = {
+      "light": Route("light", plan=False, verify_rounds=min(1, max_rounds), assure=False, score=s, why=""),
+      "standard": Route("standard", plan=True, verify_rounds=min(1, max_rounds), assure=False, score=s, why=""),
+      "deep": Route("deep", plan=True, verify_rounds=max_rounds, assure=True, score=s, why=""),
+  }[name]
+  route.why = (f"score {s:.1f} from {len(spec.deliverables)} deliverables, {len(spec.hard_constraints)} hard"
+               f" constraints, {len(spec.acceptance)} criteria, {len(spec.unknowns)} open points, {n_files} files,"
+               f" risk {spec.risk}, ambiguity {spec.ambiguity}, complexity {spec.complexity}")
+  return route
+
+
+METHOD_NOTES = {
+    "xlsx": "Spreadsheet: keep the template's sheets, headers and row keys; numbers as numbers (no text in numeric "
+            "columns); where the task asks for live formulas, write formulas AND make sure cached values exist (recalculate "
+            "with libreoffice --headless --convert-to xlsx if it is installed), since a reader without Excel sees empty "
+            "cells otherwise.",
+    "docx": "Memo or report: the decision in the first paragraph; one section per question the task asks; every "
+            "finding with its number, unit and source document; negative findings stated plainly.",
+    "zip": "Package: build every member from one script, list the members the task requires, open the zip again "
+           "and compare its member list with the task before you finish.",
+    "py": "Code deliverable: follow the interface the task specifies exactly (function names, arguments, output "
+          "schema); run it on the provided inputs and check its output before you finish.",
+    "ifc": "IFC model: every element needs a real geometric representation and placement; check the file opens "
+           "and that no product has an empty Representation.",
+    "dxf": "Drawing: use the layer names the task specifies; check entity counts and text with inspect after writing.",
+    "pdf": "PDF: generate it from the same source as the other deliverables and check its text is extractable.",
+    "csv": "CSV: the exact header the task specifies, one row per item, no empty or placeholder cells.",
+    "md": "Markdown report: answer every question the task asks, with numbers, units and sources.",
+}
+
+
+def method_notes(spec: Spec) -> str:
+  fmts = []
+  for d in spec.deliverables:
+    f = d.get("format") or ext_of(d["path"])
+    f = {"xlsm": "xlsx", "markdown": "md", "txt": "md"}.get(f, f)
+    if f in METHOD_NOTES and f not in fmts:
+      fmts.append(f)
+  if not fmts:
+    return ""
+  return "## Method notes for these deliverable formats\n" + "\n".join(f"- {METHOD_NOTES[f]}" for f in fmts)
+
+
+STEPS_NOTE = """
+
+After the contract, add the execution plan as one JSON block (```json ... ```), an array of steps:
+[{"id": "S1", "objective": "...", "context": "files or facts it needs", "depends_on": [],
+  "expected": "what exists or is known when it is done", "risk": "low|medium|high",
+  "verify": "how to check it with code or inspect"}]
+Keep it short: 3-6 steps for a simple task, at most 12 for a complex one. The last step checks every deliverable."""
+
+
+def parse_steps(text: str) -> list[dict[str, Any]]:
+  data = parse_json_block(text)
+  if isinstance(data, dict):
+    data = data.get("steps") or data.get("plan")
+  if not isinstance(data, list):
+    return []
+  steps = []
+  for i, s in enumerate(data, 1):
+    if not isinstance(s, dict) or not _text(s.get("objective")):
+      continue
+    deps = s.get("depends_on") or []
+    steps.append({
+        "id": _text(s.get("id"), 8) or f"S{i}", "objective": _text(s.get("objective"), 300),
+        "context": _text(s.get("context"), 300), "depends_on": [_text(d, 8) for d in deps if _text(d)][:8],
+        "expected": _text(s.get("expected"), 300), "risk": _level(s.get("risk")),
+        "verify": _text(s.get("verify"), 300), "status": "pending", "note": "",
+    })
+  return steps[:12]
+
+
+def render_steps(steps: list[dict[str, Any]]) -> str:
+  if not steps:
+    return ""
+  lines = ["## Execution plan (mark progress with plan_status)"]
+  for s in steps:
+    dep = f" after {','.join(s['depends_on'])}" if s["depends_on"] else ""
+    note = f" ({s['note']})" if s.get("note") else ""
+    lines.append(f"- [{s['status']}] {s['id']}{dep}: {s['objective']} -> {s['expected']}; verify: {s['verify']}{note}")
+  return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------- P4 per-role model settings
+
+
+def role_settings(text: str | None) -> dict[str, dict[str, str]]:
+  """ROLE_SETTINGS like "planner:effort=high;worker:effort=medium,output=16000" -> {role: {key: value}}."""
+  out: dict[str, dict[str, str]] = {}
+  for part in (text or "").split(";"):
+    if ":" not in part:
+      continue
+    role, kv = part.split(":", 1)
+    for item in kv.split(","):
+      if "=" in item:
+        k, v = item.split("=", 1)
+        out.setdefault(role.strip(), {})[k.strip()] = v.strip()
+  return out
+
+
+# ---------------------------------------------------------------------------- P5 evidence-based verdicts
+
+CRITERIA_NOTE = """
+
+You also get the task specification and the harness's deterministic file checks. Judge each acceptance criterion \
+and each hard constraint separately, from what you opened yourself, not from the engineer's summary. A criterion \
+without evidence you observed is INCONCLUSIVE, never PASS. If a plan was given, also list where the delivered work \
+differs from it.
+
+Reply with one JSON object:
+{"criteria": [{"id": "A1 or C2 or CHECK", "status": "PASS|PARTIAL|FAIL|INCONCLUSIVE",
+               "evidence": "what you observed: file, location, value", "fix": "what to change, if not PASS"}],
+ "plan_differences": ["..."],
+ "overall": "PASS|PARTIAL|FAIL|INCONCLUSIVE"}
+Order the criteria by grading impact: missing or misplaced deliverables, failed hard constraints, wrong numbers, \
+presentation."""
+
+
+def parse_criteria(text: str) -> dict[str, Any]:
+  """Reads a criteria verdict. A PASS without evidence becomes INCONCLUSIVE; overall cannot be better than its parts."""
+  data = parse_json_block(text)
+  if not isinstance(data, dict) or not isinstance(data.get("criteria"), list):
+    plain = (text or "").strip("*_.# \r\n\t").upper()
+    if plain == "PASS":
+      return {"criteria": [], "overall": "INCONCLUSIVE", "plan_differences": [], "parsed": False}
+    return {"criteria": [{"id": "REVIEW", "status": "FAIL", "evidence": "", "fix": _text(text, 4000)}],
+            "overall": "FAIL", "plan_differences": [], "parsed": False}
+  crit = []
+  for c in data["criteria"]:
+    if not isinstance(c, dict):
+      continue
+    status = _text(c.get("status"), 20).upper()
+    status = status if status in STATUSES else "INCONCLUSIVE"
+    evidence = _text(c.get("evidence"), 500)
+    if status == "PASS" and len(evidence) < 8:
+      status = "INCONCLUSIVE"
+    crit.append({"id": _text(c.get("id"), 12) or "?", "status": status, "evidence": evidence,
+                 "fix": _text(c.get("fix"), 500)})
+  worst = worst_status([c["status"] for c in crit]) if crit else "INCONCLUSIVE"
+  overall = _text(data.get("overall"), 20).upper()
+  overall = overall if overall in STATUSES else worst
+  overall = worst_status([overall, worst])  # the whole cannot be better than its worst part
+  diffs = [_text(x, 300) for x in (data.get("plan_differences") or []) if _text(x)][:10]
+  return {"criteria": crit, "overall": overall, "plan_differences": diffs, "parsed": True}
+
+
+def worst_status(statuses: list[str]) -> str:
+  """FAIL > PARTIAL > INCONCLUSIVE > PASS for deciding whether work remains."""
+  order = {"FAIL": 3, "PARTIAL": 2, "INCONCLUSIVE": 1, "PASS": 0}
+  return max(statuses, key=lambda s: order.get(s, 1)) if statuses else "INCONCLUSIVE"
+
+
+def criteria_gaps(verdict: dict[str, Any], check_errors: list[str]) -> str:
+  """The numbered fix list for the worker: deterministic check errors first, then non-PASS criteria."""
+  items = [f"[file check] {e}" for e in check_errors]
+  for c in verdict.get("criteria", []):
+    if c["status"] in ("FAIL", "PARTIAL"):
+      items.append(f"[{c['id']} {c['status']}] {c['fix'] or c['evidence']}" + (
+          f" (seen: {c['evidence']})" if c["fix"] and c["evidence"] else ""))
+  for c in verdict.get("criteria", []):
+    if c["status"] == "INCONCLUSIVE" and c.get("fix"):
+      items.append(f"[{c['id']} unverified] {c['fix']}")
+  for d in verdict.get("plan_differences", []):
+    items.append(f"[differs from plan] {d}")
+  return "\n".join(f"{i}. {t}" for i, t in enumerate(items, 1))
+
+
+# ---------------------------------------------------------------------------- P5b engineering assurance
+
+DIMENSIONS = ("feasibility", "human_factors", "fitness")
+
+_ASSURE_FORMAT = """Reply with one JSON object:
+{"feasibility": {"status": "PASS|PARTIAL|FAIL|INCONCLUSIVE", "critical": false,
+                 "evidence": [{"claim": "...", "source": "file/location or 'plan'", "kind": "fact|assumption|estimate|hypothesis"}],
+                 "gaps": ["..."], "risks": ["..."], "actions": ["corrective action"]},
+ "human_factors": {...same fields...},
+ "fitness": {...same fields...}}
+Rules: PASS only with evidence you can point to; with no evidence the status is INCONCLUSIVE. "critical": true \
+means the failure voids the work (a hard constraint fails, a required deliverable is missing or wrong, the task's \
+question is not answered). Keep the three dimensions independent: strength in one never offsets a failure in another."""
+
+ASSURE_DESIGN_SYSTEM = """You are an engineering assurance reviewer. Before any work starts, you assess an \
+engineering plan for a task against three independent questions:
+1. Feasibility: can this design be carried out and built with the inputs, tools, codes and constraints the task \
+gives? Do the hard constraints hold by the plan's method? Is anything assumed that the files may not support?
+2. Human factors: can the reviewing engineer follow and check the work: are inputs and revisions named, \
+assumptions to be recorded, the decision stated, items that need an engineer's approval or sign-off flagged?
+3. Fitness for purpose: does the plan answer the question the task asks, deliver every required file at its path \
+and format, and avoid work the task did not ask for?
+You see the task, its specification and the plan; you do not see files.
+
+""" + _ASSURE_FORMAT
+
+ASSURE_FINAL_HEAD = """You are an engineering assurance reviewer. The work is finished. Assess the delivered files \
+against three independent questions, from what you open yourself with your read-only tools (bash starts in \
+{workdir}; inspect renders office, PDF, DXF, IFC and zip files) and from the harness's deterministic file checks:
+1. Feasibility: would the delivered design work and be buildable: do the hard constraints hold in the numbers \
+actually delivered, are the calculations consistent, are the governing inputs the right revisions?
+2. Human factors: can the reviewing engineer follow, check and act on it: sources cited, assumptions stated, the \
+decision explicit, items needing an engineer's approval flagged, failures and uncertainties reported, not hidden?
+3. Fitness for purpose: does it answer the question the task asks, are all deliverables present at the right \
+paths and formats, are the acceptance criteria met?
+Do not create or change any file.{mcp}
+
+"""  # filled with str.format(workdir=..., mcp=...); ASSURE_FORMAT is appended after formatting (it holds braces)
+ASSURE_FORMAT = _ASSURE_FORMAT
+
+
+def parse_assurance(text: str) -> dict[str, Any]:
+  data = parse_json_block(text)
+  out: dict[str, Any] = {"parsed": isinstance(data, dict)}
+  for dim in DIMENSIONS:
+    d = data.get(dim) if isinstance(data, dict) else None
+    d = d if isinstance(d, dict) else {}
+    status = _text(d.get("status"), 20).upper()
+    status = status if status in STATUSES else "INCONCLUSIVE"
+    evidence = []
+    for e in d.get("evidence") or []:
+      if isinstance(e, str):
+        e = {"claim": e}
+      if isinstance(e, dict) and _text(e.get("claim")):
+        kind = _text(e.get("kind"), 12).lower()
+        evidence.append({"claim": _text(e.get("claim"), 300), "source": _text(e.get("source"), 200),
+                         "kind": kind if kind in ("fact", "assumption", "estimate", "hypothesis") else "hypothesis"})
+    if status == "PASS" and not any(e["kind"] == "fact" and e["source"] for e in evidence):
+      status = "INCONCLUSIVE"  # never PASS without a sourced fact
+    critical = d.get("critical", False)
+    out[dim] = {
+        "status": status,
+        "critical": status == "FAIL" and (critical if isinstance(critical, bool) else str(critical).lower() == "true"),
+        "evidence": evidence[:12],
+        "gaps": [_text(x, 300) for x in (d.get("gaps") or []) if _text(x)][:10],
+        "risks": [_text(x, 300) for x in (d.get("risks") or []) if _text(x)][:10],
+        "actions": [_text(x, 300) for x in (d.get("actions") or []) if _text(x)][:10],
+    }
+  out["decision"] = decide(out)
+  return out
+
+
+def decide(a: dict[str, Any]) -> str:
+  """No averaging: any critical failure rejects; missing evidence is never approval."""
+  dims = [a[d] for d in DIMENSIONS if d in a]
+  if any(d["status"] == "FAIL" and d["critical"] for d in dims):
+    return "REJECTED"
+  if any(d["status"] == "INCONCLUSIVE" for d in dims):
+    return "INSUFFICIENT EVIDENCE"
+  if all(d["status"] == "PASS" for d in dims):
+    return "APPROVED"
+  return "CONDITIONALLY APPROVED"
+
+
+def blockers(a: dict[str, Any]) -> list[str]:
+  out = []
+  for dim in DIMENSIONS:
+    d = a.get(dim) or {}
+    if d.get("status") in ("FAIL", "PARTIAL"):
+      for act in d.get("actions") or d.get("gaps") or []:
+        out.append(f"[{dim}{' CRITICAL' if d.get('critical') else ''}] {act}")
+  return out
+
+
+def render_assurance(a: dict[str, Any], title: str = "Engineering assurance") -> str:
+  names = {"feasibility": "Feasibility", "human_factors": "Human factors", "fitness": "Fitness for purpose"}
+  lines = [f"## {title}: {a.get('decision', '?')}"]
+  for dim in DIMENSIONS:
+    d = a.get(dim) or {}
+    lines.append(f"- {names[dim]}: {d.get('status', '?')}{' (critical)' if d.get('critical') else ''}")
+    for e in (d.get("evidence") or [])[:4]:
+      lines.append(f"  - {e['kind']}: {e['claim']}" + (f" [{e['source']}]" if e.get("source") else ""))
+    for g in (d.get("gaps") or [])[:3]:
+      lines.append(f"  - gap: {g}")
+  return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------- P8 researcher role
+
+RESEARCHER_SYSTEM = """You are a research assistant for an engineer working in a Linux container. Answer one \
+question from the project files, with read-only tools (bash starts in {workdir}; inspect renders office, PDF, DXF, \
+IFC and zip files; search_docs searches every document in the workspace). Do not create or change any file.
+
+Answer in at most 250 words: the answer first, then each supporting fact with its exact source (file, page or \
+sheet, revision) and value with unit. If the files do not settle it, say so and list what you checked. If sources \
+disagree, give both and say which revision governs."""
+
+
+def section_items(report: str, header_prefix: str) -> list[str]:
+  """The '- ' lines under the first header line that starts with `header_prefix` in a context report."""
+  items, inside = [], False
+  for line in report.splitlines():
+    if line.startswith(header_prefix):
+      inside = True
+    elif inside and line.startswith("- "):
+      items.append(line[2:])
+    elif inside:
+      break
+  return items
+
+
+def env_float(name: str, default: float) -> float:
+  try:
+    return float(os.environ.get(name, default))
+  except ValueError:
+    return default
+
+
+def log2_norm(scores: list[float]) -> list[float]:
+  """Retrieval scores to 0..1 within one result list (log-scaled, so one huge hit does not flatten the rest)."""
+  if not scores:
+    return []
+  top = max(scores)
+  return [0.0 if top <= 0 else math.log1p(max(0.0, s)) / math.log1p(top) for s in scores]

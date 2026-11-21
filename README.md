@@ -23,19 +23,41 @@ or malformed deliverables, and unverified hard constraints.
 
 Every phase is a switch, so each one can be ablated on the dev set (`PHASES=work` is the plain tool loop).
 
+### Context-driven phases (all off unless named in `PHASES`)
+
+Each one is measured on its own before it becomes a default (`scripts/profiles.json` K0 to K5 add them in order).
+All decisions come from the task text, the workspace and the model's own outputs; nothing depends on a task's
+identity. Pure decision logic lives in `engine.py` (unit-tested without a model).
+
+| Switch | Module | What happens | Model calls |
+|---|---|---|---|
+| `index` | context manager | `ple_tools.py index` builds a BM25 passage index of every workspace document (PDF, Word, Excel, DXF, IFC, text, mail) with revision, status and date per file; identical files are one document. Adds the `search_docs` tool to every role. | 0 |
+| `spec` | task analyzer | One tool-free call turns the task and survey into a JSON specification: deliverables (path, format, required content, template), constraints (hard or not, value, source), acceptance criteria, open points, search terms, risk/complexity/ambiguity. Survey paths the model missed are merged back. | 1 |
+| `validate` | context validator | Deterministic report: revision families and their latest member, documents marked superseded/void/draft, files the task names that are absent, possible value conflicts for the hard constraints. The worker keeps an assumption register. | 0 |
+| `pack` | context allocation | Queries from the specification retrieve passages; each gets `score = rel*Wr + conf*Wc + fresh*Wf + imp*Wi - noise*Wn` (`CONTEXT_WEIGHTS`), near-duplicates are dropped, the best fit `PACK_TOKENS` and are placed best-first, second-best-last. | 0 |
+| `route` | strategy engine | Light / standard / deep path from the specification and workspace size (`ROUTE` to force one): how many verify rounds, whether to plan and to run assurance; method notes per deliverable format. | 0 |
+| `steps` | planning engine | The planner also returns a JSON step list (id, objective, context, dependencies, expected result, risk, verification); the worker marks progress with `plan_status`. | 0 |
+| `checks` | verification engine | `ple_tools.py check`: every deliverable (and zip member) opens; placeholders; Excel error cells, text in numeric columns, formulas without cached values; IFC products without geometry; Python syntax; byte-identical template copies. The verifier then judges each criterion PASS/PARTIAL/FAIL/INCONCLUSIVE with evidence; a PASS without evidence becomes INCONCLUSIVE. | 0 (+ verifier) |
+| `snapshot` | controlled executor | Deliverables are copied aside before each fix round and restored if the round raised the check errors or removed a deliverable. | 0 |
+| `assure` | engineering assurance | Three independent questions (feasibility, human factors, fitness for purpose) at the design gate (plan revised once on a critical failure) and the final gate (one corrective round when REJECTED). The decision is computed, never averaged: a critical FAIL rejects, missing evidence is never approval. | 1-2 + a few |
+| `research` | multi-agent | The worker can call `ask_researcher`: a read-only assistant answers one question from the files in its own context, capped by `RESEARCH_TOKENS` and `RESEARCH_CALLS`, so the worker's context stays small. | a few per question |
+
+Every phase logs a `metric {...}` line; `analysis/classify.py` reads them.
+
 ### `ple_tools.py`
 
 Uploaded into the task container at `/tmp/.ple/` and called through `bash`. Prefers the libraries already in
 the container (openpyxl, python-docx, pypdf/pdfplumber, ezdxf, ifcopenshell) and falls back to standard-library
 parsers (OOXML zips, DXF group codes, IFC STEP lines, `pdftotext`), so `inspect` never fails with an
 ImportError. Commands: `tree`, `inspect`, `xlsx [--formulas]`, `docx`, `pdf [--pages a-b]`, `dxf`, `ifc`,
-`zip`, `pylibs`, `deliverables`.
+`zip`, `pylibs`, `deliverables`, `index`, `search`, `context`, `check`, `snapshot`.
 
 ## Files
 
 | File | Purpose |
 |---|---|
-| `serve.py` | Orchestration (`solve`), `Workspace` (MCP, helper upload, survey, audit), `Agent` (tool loop per role) |
+| `serve.py` | Orchestration (`solve`), `Workspace` (MCP, helper upload, survey, index, checks, snapshots, audit), `Agent` (tool loop per role) |
+| `engine.py` | Pure decision logic: specification, context scoring and selection, routing, plans, verdicts, assurance |
 | `ple_tools.py` | Container-side inspection helpers |
 | `taskbridge.py` | The kit's serve-protocol implementation (unchanged) |
 | `submission.yaml` | Model declaration, build and serve commands, phase settings |
@@ -49,6 +71,13 @@ ImportError. Commands: `tree`, `inspect`, `xlsx [--formulas]`, `docx`, `pdf [--p
 | `REASONING_EFFORT` | model's highest | `low`/`medium`/`high`/`max` |
 | `MAX_OUTPUT_TOKENS` | `32000` | Output cap per call |
 | `COMPACT_AT_TOKENS` | `150000` | Prompt size that triggers compaction |
+| `ROUTE` | `auto` | With `route`: `light`, `standard` or `deep` forces a path |
+| `PACK_TOKENS` | `6000` | With `pack`: size of the context pack |
+| `CONTEXT_WEIGHTS` | `rel=1,conf=0.4,fresh=0.4,imp=0.6,noise=0.6` | With `pack`: weights of the context score |
+| `ROLE_SETTINGS` | (none) | Per role effort and output cap, e.g. `planner:effort=high;worker:effort=medium,output=16000` |
+| `ASSURE_REPORT` | `log` | With `assure`: `final` also appends the assurance summary to the final answer |
+| `RESEARCH_TOKENS`, `RESEARCH_CALLS` | `150000`, `12` | With `research`: caps per question |
+| `INDEX_SECONDS` | `240` | With `index`: time limit for building the index |
 | `TOKEN_BUDGET` | `0` (no cap) | Prompt + completion tokens one task may spend; split across phases like the clock, and it lowers the compaction threshold to budget/30 |
 | `VISION` | `auto` | `off` never offers `view_image`; `auto` drops it when the endpoint refuses images |
 | `MAX_FIX_ROUNDS` | `2` | Verify-and-fix rounds |

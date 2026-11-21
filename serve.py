@@ -37,6 +37,10 @@ compaction, deadline-aware retries). What it adds, each switchable through
            the task exists, opens (zip/xlsx/docx integrity) and is not a
            template copy, with one nudge to the worker if something is missing.
 
+Further switches, each measured on its own (see README): index, spec, validate,
+pack, route, steps, checks, snapshot, assure, research. engine.py holds their
+pure decision logic.
+
 Environment: `MODEL_NAME`, `MODEL_BASE_URL`, `MODEL_API_KEY` (set by the
 evaluator); optional `PHASES`, `REASONING_EFFORT`, `MAX_OUTPUT_TOKENS`,
 `COMPACT_AT_TOKENS`, `VISION`, `MAX_FIX_ROUNDS`, `PLAN_SHARE`, `CHECK_SHARE`,
@@ -60,9 +64,11 @@ import posixpath
 import re
 import shlex
 import sys
+import time
 import types
 from typing import Any
 
+import engine
 import openai
 import taskbridge
 
@@ -151,6 +157,17 @@ PLAN_SHARE = float(os.environ.get("PLAN_SHARE", "0.08"))  # planner's share of t
 CHECK_SHARE = float(os.environ.get("CHECK_SHARE", "0.22"))  # time left when the worker stops
 MIN_STEP_SEC = 240  # a verify or fix step needs this long to be worth starting
 MIN_STEP_TOKENS = 40000  # ... and this many tokens
+# P1-P8 switches beyond the original five phases (all off unless named in PHASES):
+#   spec index validate pack route steps snapshot checks assure research
+ROUTE = os.environ.get("ROUTE", "auto")  # auto | light | standard | deep (with the 'route' phase)
+PACK_TOKENS = int(os.environ.get("PACK_TOKENS", "6000"))  # context pack size (with 'pack')
+CONTEXT_WEIGHTS = engine.parse_weights(os.environ.get("CONTEXT_WEIGHTS"))
+ROLE_SETTINGS = engine.role_settings(os.environ.get("ROLE_SETTINGS"))  # "planner:effort=high;worker:output=16000"
+ASSURE_REPORT = os.environ.get("ASSURE_REPORT", "log")  # log | final: also append the assurance summary to the answer
+RESEARCH_TOKENS = int(os.environ.get("RESEARCH_TOKENS", "150000"))  # per ask_researcher call
+RESEARCH_CALLS = int(os.environ.get("RESEARCH_CALLS", "12"))
+INDEX_SECONDS = int(os.environ.get("INDEX_SECONDS", "240"))
+EXTRA_ROOTS = ("/filesystem",)  # input trees outside the working directory that some tasks use
 IMAGE_MAX_SIDE = 1568  # pixels; larger drawings are downscaled before they are sent
 IMAGE_MAX_BYTES = 4_000_000
 TOOLS_DIR = "/tmp/.ple"
@@ -327,6 +344,32 @@ VIEW_IMAGE_TOOL = tool(
     " attached to the conversation after this call's result. Large images are downscaled to 1568 px.",
     ["path"],
     path={"type": "string"},
+)
+SEARCH_TOOL = tool(
+    "search_docs",
+    "Search every document in the workspace (PDF, Word, Excel, DXF, IFC, text, mail) for passages about a topic,"
+    " ranked by relevance. Each hit shows its file, page or sheet, revision and status, and whether a newer"
+    " version of the file exists. Use codes, item numbers, quantities and exact terms as the query.",
+    ["query"],
+    query={"type": "string"},
+    k={"type": "integer", "description": "Number of passages (default 8, at most 15)."},
+    path={"type": "string", "description": "Only files whose path contains this text."},
+)
+PLAN_STATUS_TOOL = tool(
+    "plan_status",
+    "Record progress on a step of the execution plan; returns the updated plan.",
+    ["step_id", "status"],
+    step_id={"type": "string"},
+    status={"type": "string", "enum": ["pending", "in_progress", "done", "blocked", "skipped"]},
+    note={"type": "string", "description": "What was found or produced, or why it is blocked."},
+)
+RESEARCH_TOOL = tool(
+    "ask_researcher",
+    "Ask a research assistant one question about the project files (for example: which revision governs X, what"
+    " value the specification gives for Y, every place Z is required). It searches and reads the files in its own"
+    " context and returns a short answer with sources, so your context stays small. One question per call.",
+    ["question"],
+    question={"type": "string"},
 )
 MCP_TOOLS = [
     tool(
@@ -660,6 +703,10 @@ class Workspace:
     # endpoint quirks learned from 400 responses, shared by every role so each is paid for once
     self.quirks: dict[str, Any] = {}
     self.spent = 0  # prompt + completion tokens billed so far, all roles
+    self.indexed = False
+    self.roots: list[str] = []
+    self.spec: engine.Spec | None = None
+    self.steps: list[dict[str, Any]] = []
 
   def tokens_left(self) -> int | None:
     return TOKEN_BUDGET - self.spent if TOKEN_BUDGET else None
@@ -782,6 +829,85 @@ class Workspace:
             gaps.append(f"{path} is an empty archive")
     return "\n".join(f"- {g}" for g in gaps)
 
+  async def input_roots(self) -> list[str]:
+    if not self.roots:
+      roots = [self.session.workdir]
+      for extra in EXTRA_ROOTS:
+        if extra.rstrip("/") == self.session.workdir.rstrip("/"):
+          continue
+        probe = await self.session.exec(f"test -d {shlex.quote(extra)} && echo yes", timeout_sec=30)
+        if "yes" in probe["output"]:
+          roots.append(extra)
+      self.roots = roots
+    return self.roots
+
+  async def build_index(self) -> str:
+    roots = await self.input_roots()
+    out = await self.run_tools("index", *roots, "--seconds", str(INDEX_SECONDS), timeout=INDEX_SECONDS + 180)
+    self.indexed = out.startswith("indexed")
+    return out
+
+  async def search(self, query: str, k: int = 8, path: str = "") -> str:
+    if not self.indexed:
+      return "error: the document index is not available; use inspect and bash"
+    return await self.run_tools("search", query, "--k", str(k), *(["--path", path] if path else []), timeout=120)
+
+  async def search_many(self, queries: list[str], k: int = 5) -> list[list[dict[str, Any]]]:
+    base = posixpath.dirname(self.tools_path or TOOLS_DIR + "/x")
+    await self.session.write_file(f"{base}/queries.txt", "\n".join(re.sub(r"\s+", " ", q) for q in queries))
+    out = await self.run_tools("search", "-", "--queries", f"{base}/queries.txt", "--k", str(k), timeout=300)
+    try:
+      return json.loads(out)
+    except ValueError:
+      return [[] for _ in queries]
+
+  async def context_report(self, spec: engine.Spec | None) -> str:
+    base = posixpath.dirname(self.tools_path or TOOLS_DIR + "/x")
+    args = ["--instruction", f"{base}/instruction.md"]
+    await self.session.write_file(f"{base}/instruction.md", self.session.instruction)
+    if spec:
+      terms = [c["text"] for c in spec.hard_constraints if c.get("value")] + spec.key_terms
+      await self.session.write_file(f"{base}/terms.txt", "\n".join(t[:120] for t in terms[:30]))
+      outputs = [d["path"] + " " + " ".join(d.get("must_contain") or []) for d in spec.deliverables]
+      await self.session.write_file(f"{base}/exclude.txt", "\n".join(outputs + self.deliverable_paths))
+      args += ["--terms", f"{base}/terms.txt", "--exclude", f"{base}/exclude.txt"]
+    return await self.run_tools("context", *args, timeout=180)
+
+  def targets(self) -> list[str]:
+    """Deliverable paths to check: the specification's, else the ones the survey found in the task text."""
+    paths = [d["path"] for d in self.spec.deliverables] if self.spec and self.spec.deliverables else list(self.deliverable_paths)
+    out = []
+    for p in paths:
+      p = p if p.startswith("/") else posixpath.join(self.session.workdir, p)
+      if p not in out:
+        out.append(p)
+    return out
+
+  async def check(self) -> dict[str, Any]:
+    """Deterministic deliverable checks: {'errors': [...], 'warnings': [...], 'text': str, 'n_errors', 'n_warnings'}."""
+    paths = self.targets()
+    empty = {"errors": [], "warnings": [], "text": "", "n_errors": 0, "n_warnings": 0, "missing": []}
+    if not paths or not self.tools_path:
+      return {**empty, "text": "no deliverable paths known to check"}
+    roots = await self.input_roots()
+    out = await self.run_tools("check", *paths, "--roots", ",".join(roots), "--json", timeout=300)
+    try:
+      rep = json.loads(out)
+    except ValueError:
+      return {**empty, "text": f"the file check did not run: {out[:300]}"}
+    errors = [f"{f['path']}: {e}" for f in rep["files"] for e in f["errors"]]
+    missing = [f["path"] for f in rep["files"] if "does not exist" in f["errors"]]
+    warnings = [f"{f['path']}: {w}" for f in rep["files"] for w in f["warnings"]]
+    lines = [f"{len(errors)} errors, {len(warnings)} warnings"]
+    for f in rep["files"]:
+      lines.append(f"{f['path']}: {'; '.join(f['info'])}")
+      lines += [f"  ERROR {e}" for e in f["errors"]] + [f"  WARN  {w}" for w in f["warnings"]]
+    return {"errors": errors, "warnings": warnings, "text": clip("\n".join(lines), 12000),
+            "n_errors": len(errors), "n_warnings": len(warnings), "missing": missing}
+
+  async def snapshot(self, action: str, name: str) -> str:
+    return await self.run_tools("snapshot", action, name, *(self.targets() if action == "save" else []), timeout=300)
+
   def find_mcp(self, query: str) -> str:
     words = [w for w in re.split(r"[^a-z0-9]+", query.lower()) if w]
 
@@ -816,6 +942,8 @@ class Agent:
       name: str = "agent",
       wrap_up: str = "",
       tokens_until: int = 0,
+      max_calls: int = 0,
+      cap_tokens: int = 0,
   ):
     self.wrap_up = wrap_up or (
         "Stop working now and answer with your final summary: what you delivered, where, the key results with"
@@ -843,6 +971,16 @@ class Agent:
     self.max_output = self.output_ceiling
     self.pending_images: list[dict[str, Any]] = []
     self.calls = 0
+    self.used = 0  # tokens this agent billed
+    self.max_calls = max_calls  # 0 = no limit
+    self.cap_tokens = cap_tokens  # 0 = no own cap (the task budget still applies)
+    role = re.sub(r"\d+$", "", name)
+    settings = ROLE_SETTINGS.get(role, {})
+    if settings.get("effort") and "effort" not in ws.quirks:  # an endpoint that refused effort keeps it off
+      self.effort = {} if settings["effort"] in ("none", "off") else {"reasoning_effort": settings["effort"]}
+    if settings.get("output", "").isdigit():
+      self.output_ceiling = min(self.output_ceiling, int(settings["output"]))
+      self.max_output = self.output_ceiling
 
   def has_tool(self, name: str) -> bool:
     return any(t["function"]["name"] == name for t in self.tools)
@@ -860,6 +998,8 @@ class Agent:
       if self.out_of_tokens():
         await self.session.log(f"{self.name}: token budget for this step is used up ({self.ws.spent} spent)")
         return await self.finish("The token budget for this step is used up.")
+      if self.max_calls and self.calls >= self.max_calls:
+        return await self.finish("You have used the model calls for this step.")
       try:
         reply = await self.complete(head=head)
       except OutOfTime:
@@ -917,8 +1057,11 @@ class Agent:
 
   def out_of_tokens(self) -> bool:
     """True when the next call (the prompt as it stands plus a reply) no longer fits this step's tokens."""
+    need = (self.prompt_tokens or self.estimate_prompt_tokens()) + MIN_OUTPUT
+    if self.cap_tokens and self.used + need > self.cap_tokens:
+      return True
     room = self.step_tokens()
-    return room is not None and room < (self.prompt_tokens or self.estimate_prompt_tokens()) + MIN_OUTPUT
+    return room is not None and room < need
 
   def calls_left(self) -> int | None:
     room = self.step_tokens()
@@ -1090,8 +1233,7 @@ class Agent:
       stream = await client.chat.completions.create(
           model=MODEL,
           messages=marked(messages),
-          tools=self.tools,
-          tool_choice=tool_choice,
+          **({"tools": self.tools, "tool_choice": tool_choice} if self.tools else {}),
           stream=True,
           stream_options={"include_usage": True},
           **self.effort,
@@ -1137,8 +1279,8 @@ class Agent:
     stream = await client.responses.create(
         model=MODEL,
         input=response_input(messages),
-        tools=[{"type": "function", **t["function"], "strict": False} for t in self.tools],
-        tool_choice=tool_choice,
+        **({"tools": [{"type": "function", **t["function"], "strict": False} for t in self.tools],
+            "tool_choice": tool_choice} if self.tools else {}),
         stream=True,
         store=False,
         include=["reasoning.encrypted_content"],
@@ -1192,6 +1334,7 @@ class Agent:
       return
     cached = getattr(getattr(usage, "prompt_tokens_details", None), "cached_tokens", 0) or 0
     self.ws.spent += (usage.prompt_tokens or 0) + (usage.completion_tokens or 0)
+    self.used += (usage.prompt_tokens or 0) + (usage.completion_tokens or 0)
     await self.session.usage(MODEL, usage.prompt_tokens or 0, usage.completion_tokens or 0, cached)
 
   # ---- tools ---------------------------------------------------------------
@@ -1218,6 +1361,9 @@ class Agent:
           "edit_file": self.edit_file,
           "inspect": self.inspect,
           "view_image": self.view_image,
+          "search_docs": self.search_docs,
+          "plan_status": self.plan_status,
+          "ask_researcher": self.ask_researcher,
       }.get(name)
       return clip(await handler(**args)) if handler else f"error: there is no tool named {name}"
     except taskbridge.TaskError as exc:
@@ -1227,6 +1373,31 @@ class Agent:
 
   def path(self, path: str) -> str:
     return path if path.startswith("/") else posixpath.join(self.session.workdir, path)
+
+  async def search_docs(self, query: str, k: int = 8, path: str = "") -> str:
+    k = max(1, min(15, int(k or 8)))
+    return await self.ws.search(str(query), k, str(path or ""))
+
+  async def plan_status(self, step_id: str, status: str, note: str = "") -> str:
+    for step in self.ws.steps:
+      if step["id"].lower() == str(step_id).lower():
+        step["status"], step["note"] = str(status), str(note)[:200]
+        return engine.render_steps(self.ws.steps)
+    return f"error: no step {step_id!r}; the steps are {', '.join(s['id'] for s in self.ws.steps)}"
+
+  async def ask_researcher(self, question: str) -> str:
+    fmt = dict(workdir=self.session.workdir)
+    researcher = Agent(
+        self.ws, engine.RESEARCHER_SYSTEM.format(**fmt), str(question)[:2000],
+        role_tools(self.ws, write=False), self.until, name="researcher", tokens_until=self.tokens_until,
+        max_calls=RESEARCH_CALLS, cap_tokens=RESEARCH_TOKENS,
+        wrap_up="Stop searching and answer now with what you found, each fact with its source.",
+    )
+    t0 = self.session.time_left()
+    answer = await researcher.run()
+    await metric(self.session, phase="researcher", calls=researcher.calls, tokens=researcher.used,
+                 seconds=None if t0 is None else round(t0 - (self.session.time_left() or 0)))
+    return answer or "The researcher could not find an answer in the files."
 
   async def bash(self, command: str, timeout_sec: int = 120) -> str:
     cap = int(self.session.limits.get("exec_timeout_sec") or 600)
@@ -1374,7 +1545,7 @@ class Agent:
 # ---- orchestration ----------------------------------------------------------
 
 
-def role_tools(ws: Workspace, write: bool) -> list[dict[str, Any]]:
+def role_tools(ws: Workspace, write: bool, research: bool = False) -> list[dict[str, Any]]:
   tools = [BASH_TOOL, READ_TOOL]
   if write:
     tools += [WRITE_TOOL, EDIT_TOOL]
@@ -1382,8 +1553,37 @@ def role_tools(ws: Workspace, write: bool) -> list[dict[str, Any]]:
     tools.append(INSPECT_TOOL)
   if ws.vision:
     tools.append(VIEW_IMAGE_TOOL)
+  if ws.indexed:
+    tools.append(SEARCH_TOOL)
+  if write and ws.steps:
+    tools.append(PLAN_STATUS_TOOL)
+  if research:
+    tools.append(RESEARCH_TOOL)
   tools += ws.mcp_functions
   return tools
+
+
+async def metric(session: taskbridge.Session, **fields: Any) -> None:
+  """One machine-readable line per phase for the offline analysis (analysis/classify.py reads 'metric {...}')."""
+  await session.log("metric " + json.dumps(fields, default=str))
+
+
+VERIFIER_CRITERIA_HEAD = VERIFIER_SYSTEM.split("\n\nIf everything holds")[0]  # + engine.CRITERIA_NOTE after format()
+
+
+async def make_spec(ws: Workspace, task: str, until: float, tokens_until: int) -> engine.Spec:
+  """P1: one tool-free call turns the task and the survey into a machine-readable specification."""
+  agent = Agent(ws, engine.SPEC_SYSTEM, task, [], until, name="spec", tokens_until=tokens_until, max_calls=3,
+                wrap_up="Reply now with the JSON object only.")
+  spec = engine.parse_spec(await agent.run())
+  if not spec.parsed and agent.calls < 3:
+    agent.messages.append({"role": "user", "content": "That was not one valid JSON object. Reply with the JSON object only."})
+    spec = engine.parse_spec(await agent.run())
+  added = engine.merge_survey_paths(spec, ws.deliverable_paths)
+  await metric(ws.session, phase="spec", parsed=spec.parsed, deliverables=len(spec.deliverables),
+               hard=len(spec.hard_constraints), criteria=len(spec.acceptance), added_from_survey=len(added),
+               risk=spec.risk, complexity=spec.complexity, ambiguity=spec.ambiguity, tokens=agent.used)
+  return spec
 
 
 async def solve(session: taskbridge.Session) -> str:
@@ -1391,6 +1591,7 @@ async def solve(session: taskbridge.Session) -> str:
       f"task: workdir {session.workdir}, model {MODEL}, {len(session.mcp_servers)} MCP server(s), phases {sorted(PHASES)}",
       file=sys.stderr,
   )
+  t_start = time.monotonic()
   ws = Workspace(session)
   await ws.setup()
   total = session.time_left()
@@ -1407,34 +1608,109 @@ async def solve(session: taskbridge.Session) -> str:
     """Tokens left in the budget when `share` of it remains (never less than the wrap-up margin)."""
     return max(token_margin, int(TOKEN_BUDGET * share)) if TOKEN_BUDGET else 0
 
-  def time_for(until: float, tokens_until: int = 0) -> bool:
+  def time_for(until: float, tokens_until: int = 0, min_sec: float = MIN_STEP_SEC,
+               min_tokens: int = MIN_STEP_TOKENS) -> bool:
     left, tokens = session.time_left(), ws.tokens_left()
-    if tokens is not None and tokens - tokens_until < MIN_STEP_TOKENS:
+    if tokens is not None and tokens - tokens_until < min_tokens:
       return False
-    return left is None or left - until >= MIN_STEP_SEC
+    return left is None or left - until >= min_sec
 
   task = session.instruction
+  n_files = 0
   if "survey" in PHASES:
     try:
-      task = f"{task}\n\n{await ws.survey()}"
+      survey = await ws.survey()
+      task = f"{task}\n\n{survey}"
+      n_files = sum(int(n) for n in re.findall(r": (\d+) files, ", survey))
     except (taskbridge.TaskError, RuntimeError, ValueError) as exc:
       await session.log(f"survey failed: {exc}")
   minutes = int(total / 60) if total else "unlimited"
   fmt = dict(workdir=session.workdir, mcp=ws.mcp_note)
 
-  plan = ""
-  if "plan" in PHASES and time_for(left_at(1 - PLAN_SHARE), tokens_at(1 - PLAN_SHARE)):
+  # ---- P1: document index and task specification
+  if "index" in PHASES and ws.tools_path:
+    t0 = time.monotonic()
+    note = await ws.build_index()
+    await session.log(f"index: {note[:600]}")
+    await metric(session, phase="index", ok=ws.indexed, seconds=round(time.monotonic() - t0))
+  spec = None
+  if "spec" in PHASES and time_for(left_at(1 - PLAN_SHARE / 2), tokens_at(1 - PLAN_SHARE / 2), 60, 15000):
+    spec = await make_spec(ws, task, left_at(1 - PLAN_SHARE / 2), tokens_at(1 - PLAN_SHARE / 2))
+    ws.spec = spec
+    await session.log(engine.render_spec(spec)[:3000])
+
+  # ---- P3: strategy (route) chosen from the specification
+  rounds_max, do_plan, do_assure = MAX_FIX_ROUNDS, "plan" in PHASES, "assure" in PHASES
+  if "route" in PHASES:
+    route = engine.choose_route(spec or engine.Spec(), n_files, ROUTE, MAX_FIX_ROUNDS)
+    rounds_max, do_plan, do_assure = route.verify_rounds, do_plan and route.plan, do_assure and route.assure
+    await session.log(f"route: {route.name} ({route.why})")
+    await metric(session, phase="route", route=route.name, score=round(route.score, 2), plan=do_plan,
+                 verify_rounds=rounds_max, assure=do_assure)
+
+  # ---- P2: context check and context pack
+  context_note = pack = ""
+  if "validate" in PHASES and ws.indexed:
+    report = await ws.context_report(spec)
+    context_note = engine.CONTEXT_CHECK_NOTE.format(report=clip(report, 6000))
+    await metric(session, phase="validate", chars=len(report), families=report.count("- latest:"),
+                 flagged=len(engine.section_items(report, "Documents marked")),
+                 missing=len(engine.section_items(report, "Files the task names")),
+                 conflicts=len(engine.section_items(report, "Possible conflicts")))
+  if "pack" in PHASES and ws.indexed and spec:
+    queries = engine.pack_queries(spec)
+    results = await ws.search_many([q for q, _ in queries], 5)
+    items = []
+    for (q, imp), hits in zip(queries, results):
+      for h, rel in zip(hits, engine.log2_norm([h["score"] for h in hits])):
+        items.append({**h, "relevance": rel, "importance": imp, "query": q})
+    chosen = engine.select_context(items, PACK_TOKENS, CONTEXT_WEIGHTS)
+    pack = engine.render_pack(chosen)
+    await metric(session, phase="pack", queries=len(queries), candidates=len(items), chosen=len(chosen),
+                 tokens=len(pack) // 4)
+
+  spec_text = engine.render_spec(spec) if spec else ""
+  methods = engine.method_notes(spec) if spec and "route" in PHASES else ""
+  enriched = "\n\n".join(x for x in (task, spec_text, context_note, methods, pack) if x)
+
+  # ---- planning, with design assurance (gate 1)
+  plan = plan_text = design_note = ""
+  if do_plan and time_for(left_at(1 - PLAN_SHARE), tokens_at(1 - PLAN_SHARE)):
     planner = Agent(
-        ws, PLANNER_SYSTEM.format(**fmt), task, role_tools(ws, write=False), left_at(1 - PLAN_SHARE), name="planner",
+        ws, PLANNER_SYSTEM.format(**fmt) + (engine.STEPS_NOTE if "steps" in PHASES else ""), enriched,
+        role_tools(ws, write=False), left_at(1 - PLAN_SHARE), name="planner",
         tokens_until=tokens_at(1 - PLAN_SHARE),
         wrap_up="Stop inspecting and reply now with the deliverable contract from what you have seen so far; mark"
         " anything you could not check as 'to confirm'.",
     )
     plan = await planner.run()
     await session.log(f"plan ({planner.calls} calls): {plan[:1500]}")
+    if do_assure and plan and time_for(left_at(1 - 1.5 * PLAN_SHARE), tokens_at(1 - 1.5 * PLAN_SHARE)):
+      for attempt in (1, 2):
+        design = await assure(ws, engine.ASSURE_DESIGN_SYSTEM, f"## Task\n{session.instruction}\n\n{spec_text}\n\n## Plan\n{plan}",
+                              [], left_at(1 - 1.5 * PLAN_SHARE), tokens_at(1 - 1.5 * PLAN_SHARE), f"design{attempt}")
+        problems = engine.blockers(design)
+        if design["decision"] != "REJECTED" or not problems:
+          break
+        if attempt == 2 or not time_for(left_at(1 - 2 * PLAN_SHARE), tokens_at(1 - 2 * PLAN_SHARE)):
+          design_note = ("## Unresolved design-review issues\nAn assurance review found these critical issues in the plan."
+                         " Resolve them; any you cannot resolve must be stated plainly in the deliverable and your summary:\n"
+                         + "\n".join(f"- {b}" for b in problems))
+          break
+        planner.until, planner.tokens_until = left_at(1 - 2 * PLAN_SHARE), tokens_at(1 - 2 * PLAN_SHARE)
+        planner.messages.append({"role": "user", "content": (
+            "An independent assurance review of your plan found critical problems:\n" + "\n".join(f"- {b}" for b in problems)
+            + "\nRevise the whole contract to fix them, and reply with the complete revised contract.")})
+        plan = await planner.run() or plan
+    if "steps" in PHASES:
+      ws.steps = engine.parse_steps(plan)
+      await metric(session, phase="steps", steps=len(ws.steps))
+    plan_text = re.sub(r"```json.*?```", "", plan, flags=re.S).strip() if ws.steps else plan
 
   checks = "verify" in PHASES or "audit" in PHASES
-  worker_task = f"{task}\n\n## Deliverable contract (from the planner)\n{plan}" if plan else task
+  worker_task = "\n\n".join(x for x in (
+      enriched, f"## Deliverable contract (from the planner)\n{plan_text}" if plan_text else "",
+      engine.render_steps(ws.steps), design_note) if x)
   worker = Agent(
       ws,
       WORKER_SYSTEM.format(
@@ -1445,7 +1721,7 @@ async def solve(session: taskbridge.Session) -> str:
           rules=ENGINEERING_RULES,
       ),
       worker_task,
-      role_tools(ws, write=True),
+      role_tools(ws, write=True, research="research" in PHASES),
       left_at(CHECK_SHARE) if checks else finish_margin,
       final=True,
       name="worker",
@@ -1453,40 +1729,87 @@ async def solve(session: taskbridge.Session) -> str:
   )
   summary = await worker.run()
   await session.log(f"worker done ({worker.calls} calls)")
+  await metric(session, phase="work", calls=worker.calls, tokens=worker.used)
 
+  # ---- verification (P5: deterministic checks + per-criterion evidence), with rollback (P4)
   rounds = 0
   if "verify" in PHASES:
-    for rounds in range(1, MAX_FIX_ROUNDS + 1):
+    for rounds in range(1, rounds_max + 1):
       if not time_for(left_at(CHECK_SHARE / 2), tokens_at(CHECK_SHARE / 2)):
         break
-      review = f"## Task\n{session.instruction}\n\n## Plan\n{plan or '(none)'}\n\n## The engineer's summary\n{summary}"
+      check = await ws.check() if "checks" in PHASES else None
+      if check is not None:
+        review = (f"## Task\n{session.instruction}\n\n{spec_text}\n\n## Plan\n{plan_text or '(none)'}\n\n"
+                  f"## The engineer's summary\n{summary}\n\n## Deterministic file checks (by the harness)\n{check['text']}")
+        system = VERIFIER_CRITERIA_HEAD.format(**fmt) + engine.CRITERIA_NOTE
+      else:
+        review = f"## Task\n{session.instruction}\n\n## Plan\n{plan or '(none)'}\n\n## The engineer's summary\n{summary}"
+        system = VERIFIER_SYSTEM.format(**fmt)
       verifier = Agent(
-          ws, VERIFIER_SYSTEM.format(**fmt), review, role_tools(ws, write=False), left_at(CHECK_SHARE / 2), name=f"verifier{rounds}",
+          ws, system, review, role_tools(ws, write=False), left_at(CHECK_SHARE / 2), name=f"verifier{rounds}",
           tokens_until=tokens_at(CHECK_SHARE / 2),
-          wrap_up="Stop checking and reply now with the numbered list of gaps you have found so far, or the single"
-          " word PASS if you found none.",
+          wrap_up=("Stop checking and reply now with the JSON verdict for what you have checked so far."
+                   if check is not None else "Stop checking and reply now with the numbered list of gaps you have"
+                   " found so far, or the single word PASS if you found none."),
       )
-      verdict = await verifier.run()
-      await session.log(f"verifier {rounds} ({verifier.calls} calls): {verdict[:1500]}")
-      if verdict.strip("*_.# \r\n\t").upper() in ("", "PASS") or not time_for(finish_margin, token_margin):
+      verdict_text = await verifier.run()
+      await session.log(f"verifier {rounds} ({verifier.calls} calls): {verdict_text[:1500]}")
+      if check is not None:
+        verdict = engine.parse_criteria(verdict_text)
+        gaps = engine.criteria_gaps(verdict, check["errors"])
+        counts = {s: sum(c["status"] == s for c in verdict["criteria"]) for s in engine.STATUSES}
+        await metric(session, phase=f"verify{rounds}", overall=verdict["overall"], parsed=verdict["parsed"],
+                     check_errors=check["n_errors"], check_warnings=check["n_warnings"], calls=verifier.calls,
+                     tokens=verifier.used, **counts)
+        done = verdict["overall"] == "PASS" and not check["errors"]
+      else:
+        gaps = verdict_text
+        done = verdict_text.strip("*_.# \r\n\t").upper() in ("", "PASS")
+        await metric(session, phase=f"verify{rounds}", overall="PASS" if done else "gaps", calls=verifier.calls,
+                     tokens=verifier.used)
+      if done or not gaps.strip() or not time_for(finish_margin, token_margin):
         break
+      before = None
+      if "snapshot" in PHASES:
+        await ws.snapshot("save", f"round{rounds}")
+        before = check if check is not None else await ws.check()
+      summary_before = summary
       worker.until, worker.tokens_until = finish_margin, token_margin
       worker.messages.append({
           "role": "user",
           "content": (
               "An independent reviewer checked your files and found these gaps:\n"
-              f"{verdict}\n\nFix them in order (deliverables and hard constraints first), re-open each fixed file to"
+              f"{gaps}\n\nFix them in order (deliverables and hard constraints first), re-open each fixed file to"
               " confirm, then reply with your updated summary."
           ),
       })
       summary = await worker.run() or summary
+      if before is not None:
+        after = await ws.check()
+        lost = sorted(set(after["missing"]) - set(before["missing"]))  # a deliverable that existed is gone
+        rolled = after["n_errors"] > before["n_errors"] or bool(lost)
+        if rolled:
+          await ws.snapshot("restore", f"round{rounds}")
+          summary = summary_before
+          worker.messages.append({"role": "user", "content": (
+              f"The harness restored the deliverables to their state before this fix round: your changes"
+              + (f" removed {', '.join(lost)} and" if lost else "")
+              + f" left {after['n_errors']} file-check errors against {before['n_errors']} before ("
+              + "; ".join(after["errors"][:5]) + "). Do not repeat those changes.")})
+        await metric(session, phase=f"fix{rounds}", errors_before=before["n_errors"], errors_after=after["n_errors"],
+                     lost=len(lost), rolled_back=rolled)
 
+  # ---- deterministic audit (+ file checks when enabled)
   if "audit" in PHASES and time_for(finish_margin, token_margin):
     try:
       gaps = await ws.audit()
     except (taskbridge.TaskError, RuntimeError, ValueError) as exc:
       gaps = ""
       await session.log(f"audit failed: {exc}")
+    if "checks" in PHASES:
+      final_check = await ws.check()
+      if final_check["errors"]:
+        gaps = "\n".join(x for x in (gaps, *(f"- {e}" for e in final_check["errors"][:15])) if x)
     if gaps:
       await session.log(f"audit gaps:\n{gaps}")
       worker.until, worker.tokens_until = finish_margin, token_margin
@@ -1499,9 +1822,49 @@ async def solve(session: taskbridge.Session) -> str:
           ),
       })
       summary = await worker.run() or summary
+    await metric(session, phase="audit", gaps=gaps.count("\n") + 1 if gaps else 0)
+
+  # ---- final engineering assurance (gate 3), with one corrective round on a critical failure
+  if do_assure and time_for(finish_margin, token_margin):
+    check = await ws.check()
+    review = (f"## Task\n{session.instruction}\n\n{spec_text}\n\n## Plan\n{plan_text or '(none)'}\n\n"
+              f"## The engineer's summary\n{summary}\n\n## Deterministic file checks (by the harness)\n{check['text']}")
+    final_until = left_at(CHECK_SHARE / 4)
+    final = await assure(ws, engine.ASSURE_FINAL_HEAD.format(**fmt) + engine.ASSURE_FORMAT, review, role_tools(ws, write=False),
+                         final_until, max(token_margin, tokens_at(CHECK_SHARE / 4)), "final")
+    problems = engine.blockers(final)
+    if final["decision"] == "REJECTED" and problems and time_for(finish_margin, token_margin):
+      worker.until, worker.tokens_until = finish_margin, token_margin
+      worker.messages.append({"role": "user", "content": (
+          "A final engineering assurance review rejected the work for these reasons:\n"
+          + "\n".join(f"- {b}" for b in problems)
+          + "\nFix what you can in the files now. Anything you cannot fix must be stated plainly in the deliverable"
+          " and in your summary. Then reply with your final summary.")})
+      summary = await worker.run() or summary
+      await metric(session, phase="assure_fix", blockers=len(problems))
+    if ASSURE_REPORT == "final" and summary:
+      summary = f"{summary}\n\n{engine.render_assurance(final, 'Engineering assurance (harness review)')}"
+      session.final_message = summary
+
   if TOKEN_BUDGET:
     await session.log(f"tokens: {ws.spent} of {TOKEN_BUDGET} budgeted")
+  await metric(session, phase="end", tokens=ws.spent, seconds=round(time.monotonic() - t_start), rounds=rounds,
+               phases=sorted(PHASES))
   return summary or session.final_message
+
+
+async def assure(ws: Workspace, system: str, review: str, tools: list[dict[str, Any]], until: float,
+                 tokens_until: int, label: str) -> dict[str, Any]:
+  """P5b: one independent three-dimension assessment; the decision is computed, never averaged."""
+  agent = Agent(ws, system, review, tools, until, name="assure", tokens_until=tokens_until,
+                max_calls=3 if not tools else 25,
+                wrap_up="Stop and reply now with the JSON assessment of what you have checked so far.")
+  result = engine.parse_assurance(await agent.run())
+  await ws.session.log(engine.render_assurance(result, f"Assurance ({label})")[:3000])
+  await metric(ws.session, phase=f"assure_{label}", decision=result["decision"], parsed=result["parsed"],
+               calls=agent.calls, tokens=agent.used,
+               **{d: result[d]["status"] + ("!" if result[d]["critical"] else "") for d in engine.DIMENSIONS})
+  return result
 
 
 if __name__ == "__main__":

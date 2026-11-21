@@ -24,6 +24,11 @@ Usage (always `python3 /tmp/.ple/ple_tools.py <command> ...`):
   zip <file>                  member list with sizes
   pylibs                      which engineering libraries import in this container
   deliverables <text-file>    absolute output paths mentioned in a task text, and whether they exist
+  index <dir>... [--seconds N]  build the passage index of every document (BM25), with revision/status per file
+  search <query> [--k N] [--path substr] [--json]   ranked passages with source, revision and status
+  context [--instruction f] [--terms f]  revision families, flagged documents, missing named files, value conflicts
+  check <path>... [--roots a,b] [--json]  deterministic deliverable checks (opens, placeholders, errors, geometry)
+  snapshot save|restore <name> [paths...]  copy deliverables aside and put them back
 """
 
 from __future__ import annotations
@@ -436,6 +441,740 @@ def docx_like_pptx(path: str) -> str:
   return "\n".join(parts)
 
 
+# --------------------------------------------------------------------------- P1 document index and search
+
+TOOL_HOME = os.path.dirname(os.path.abspath(__file__))  # where the harness put this file
+INDEX_PATH = os.path.join(TOOL_HOME, "index.json")
+INDEX_EXT = {".txt", ".md", ".csv", ".tsv", ".json", ".xml", ".html", ".htm", ".py", ".yaml", ".yml", ".ini",
+             ".cfg", ".toml", ".tex", ".eml", ".log", ".sql", ".inp", ".dat", ".docx", ".xlsx", ".xlsm", ".pdf",
+             ".dxf", ".ifc", ".pptx", ".rtf"}
+SKIP_ROOTS = (TOOL_HOME, "/tmp/.ple", "/dev/shm/.ple", "/var/tmp/.ple", "/proc", "/sys")
+CHUNK_CHARS = 1200
+STATUS_WORDS = ("superseded", "void", "withdrawn", "obsolete", "draft", "preliminary", "not for construction",
+                "for review", "for comment", "issued for construction", "for construction", "approved", "final",
+                "issued", "current")
+REV_RE = re.compile(r"(?:(?<![a-z])rev(?:ision)?[\s._-]*([0-9]{1,3}|[a-z]{1,2})(?![a-z0-9])"
+                    r"|(?<![a-z0-9])r([0-9]{1,2})(?![a-z0-9])|(?<![a-z0-9])v([0-9]{1,3})(?![a-z0-9]))", re.I)
+DATE_RE = re.compile(r"(?<!\d)(20\d\d)[-_./]?([01]\d)[-_./]?([0-3]\d)(?!\d)|(?<!\d)([01]?\d)/([0-3]?\d)/(20\d\d)(?!\d)")
+MONTHS = "january february march april may june july august september october november december".split()
+
+
+def tokens(text: str) -> list[str]:
+  text = re.sub(r"(\d),(\d{3})\b", r"\1\2", text.lower())
+  return re.findall(r"[a-z0-9]+(?:\.[0-9]+)?", text)
+
+
+def doc_meta(path: str, head: str) -> dict:
+  """Revision, status and date read from the file name first, then from the first page of text."""
+  name = os.path.basename(path)
+  rev = ""
+  m = REV_RE.search(os.path.splitext(name)[0]) or REV_RE.search(head[:3000])
+  if m:
+    rev = next(g for g in m.groups() if g).upper()
+  low = re.sub(r"[_\-.]+", " ", name.lower())
+  status = next((w for w in STATUS_WORDS if re.search(r"\b" + re.escape(w) + r"\b", low)), "")
+  if not status:  # a stamp on the first page: a short line that is mostly the status word
+    strong = ("superseded", "void", "withdrawn", "obsolete", "draft", "preliminary", "not for construction",
+              "issued for construction")
+    for line in head[:1500].splitlines()[:25]:
+      words = re.sub(r"^\[[^\]]*\]\s*", "", line).lower().split()
+      if 0 < len(words) <= 6:
+        hit = next((w for w in strong if re.search(r"\b" + re.escape(w) + r"\b", " ".join(words))), "")
+        if hit:
+          status = hit
+          break
+  date = ""
+  dm = DATE_RE.search(name) or DATE_RE.search(head[:3000])
+  if dm:
+    g = dm.groups()
+    date = f"{g[0]}-{g[1]}-{g[2]}" if g[0] else f"{g[5]}-{int(g[3]):02d}-{int(g[4]):02d}"
+  else:
+    mm = re.search(r"\b(" + "|".join(MONTHS) + r")\s+([0-3]?\d),?\s+(20\d\d)\b", head[:3000], re.I)
+    if mm:
+      date = f"{mm.group(3)}-{MONTHS.index(mm.group(1).lower()) + 1:02d}-{int(mm.group(2)):02d}"
+  return {"revision": rev, "status": status, "date": date}
+
+
+def family_key(path: str) -> str:
+  base = os.path.splitext(os.path.basename(path))[0].lower()
+  base = DATE_RE.sub(" ", base)  # dates first: their separators are part of the pattern
+  base = REV_RE.sub(" ", " " + re.sub(r"[_\-.]+", " ", base))
+  base = re.sub(r"\b(copy|final|draft|superseded|old|new|latest|current|issued|signed|markup|marked up)\b", " ", base)
+  base = re.sub(r"\(\d+\)", " ", base)
+  return re.sub(r"[^a-z0-9]+", " ", base).strip()
+
+
+def rev_rank(meta: dict, mtime: float) -> tuple:
+  r = meta.get("revision", "")
+  num = int(r) if r.isdigit() else (sum((ord(c) - 64) * 26 ** i for i, c in enumerate(reversed(r))) if r.isalpha() else -1)
+  bad = meta.get("status") in ("superseded", "void", "withdrawn", "obsolete")
+  return (not bad, num, meta.get("date", ""), mtime)
+
+
+def confidence_of(status: str) -> float:
+  if status in ("superseded", "void", "withdrawn", "obsolete"):
+    return 0.2
+  if status in ("draft", "preliminary", "not for construction", "for review", "for comment"):
+    return 0.6
+  if status in ("issued for construction", "for construction", "approved", "final", "issued", "current"):
+    return 1.0
+  return 0.75
+
+
+def chunk_text(text: str) -> list[tuple[str, str]]:
+  """(locator, chunk) pairs: ~CHUNK_CHARS each, cut at line ends, each tagged with the last '## ' heading."""
+  out, buf, loc, cur_loc = [], [], "", ""
+  size = 0
+  for line in text.splitlines():
+    if line.startswith("## ") and not line.startswith("## table"):
+      if buf and size > 200:
+        out.append((loc, "\n".join(buf)))
+        buf, size = [], 0
+      cur_loc = line[3:].strip()[:60]
+    if not buf:
+      loc = cur_loc
+    buf.append(line)
+    size += len(line) + 1
+    if size >= CHUNK_CHARS:
+      out.append((loc, "\n".join(buf)))
+      buf, size = [], 0
+  if buf and "".join(buf).strip():
+    out.append((loc, "\n".join(buf)))
+  return out
+
+
+def build_index(roots: list[str], out_path: str = INDEX_PATH, seconds: float = 240) -> str:
+  import hashlib
+  import time
+
+  t0 = time.time()
+  docs, chunks, postings, lengths = [], [], collections.defaultdict(list), []
+  skipped, failed = 0, []
+  seen_real, seen_sha = set(), {}
+  for root in roots:
+    for dirpath, dirnames, filenames in os.walk(root):
+      if dirpath.startswith(SKIP_ROOTS):
+        dirnames[:] = []
+        continue
+      dirnames[:] = sorted(d for d in dirnames if d not in NOISE_DIRS and not d.startswith("."))
+      for f in sorted(filenames):
+        p = os.path.join(dirpath, f)
+        ext = os.path.splitext(f)[1].lower()
+        try:
+          real, st = os.path.realpath(p), os.stat(p)
+        except OSError:
+          continue
+        if real in seen_real or ext not in INDEX_EXT or st.st_size > 40_000_000 or st.st_size == 0:
+          continue
+        seen_real.add(real)
+        if time.time() - t0 > seconds:
+          skipped += 1
+          continue
+        try:
+          text = inspect(p)[:300_000]
+        except Exception as exc:  # pylint: disable=broad-except
+          failed.append(f"{p}: {type(exc).__name__}")
+          continue
+        with open(p, "rb") as fh:
+          sha = hashlib.sha1(fh.read()).hexdigest()
+        if sha in seen_sha:  # the same bytes at another path: one document, two locations
+          docs[seen_sha[sha]].setdefault("also", []).append(p)
+          continue
+        seen_sha[sha] = len(docs)
+        meta = doc_meta(p, text)
+        d = len(docs)
+        docs.append({"path": p, "kind": ext.lstrip("."), "size": st.st_size, "mtime": st.st_mtime, "sha1": sha,
+                     "family": family_key(p), **meta})
+        for loc, body in chunk_text(text):
+          cid = len(chunks)
+          chunks.append({"d": d, "loc": loc, "text": body})
+          toks = tokens(body)
+          lengths.append(len(toks))
+          for term, tf in collections.Counter(toks).items():
+            postings[term].append([cid, tf])
+  fam = collections.defaultdict(list)
+  for i, d in enumerate(docs):
+    fam[d["family"]].append(i)
+  for key, members in list(fam.items()):
+    if len({os.path.basename(docs[i]["path"]).lower() for i in members}) < 2:
+      for i in members:  # same name in different folders: separate documents, not versions
+        docs[i]["family"] = f"{key}#{i}"
+      fam[key] = []
+      for i in members:
+        fam[docs[i]["family"]] = [i]
+  for members in fam.values():
+    if not members:
+      continue
+    latest = max(members, key=lambda i: rev_rank(docs[i], docs[i]["mtime"]))
+    for i in members:
+      docs[i]["family_size"] = len(members)
+      docs[i]["latest"] = i == latest
+  os.makedirs(os.path.dirname(out_path), exist_ok=True)
+  with open(out_path, "w") as fh:
+    json.dump({"docs": docs, "chunks": chunks, "postings": postings, "lengths": lengths,
+               "avgdl": (sum(lengths) / len(lengths)) if lengths else 1.0, "roots": roots}, fh)
+  kinds = collections.Counter(d["kind"] for d in docs)
+  fams = sum(1 for m in fam.values() if len(m) > 1)
+  return (f"indexed {len(docs)} documents ({', '.join(f'{k} {v}' for k, v in kinds.most_common(10))}), {len(chunks)}"
+          f" passages, {len(postings)} terms in {time.time() - t0:.0f} s; {fams} document families with several"
+          f" versions; {skipped} files skipped for time; {len(failed)} failed" +
+          ("".join(f"\n  failed: {x}" for x in failed[:10])))
+
+
+_INDEX_CACHE: dict = {}
+
+
+def load_index(path: str = INDEX_PATH) -> dict:
+  if path not in _INDEX_CACHE:
+    with open(path) as fh:
+      _INDEX_CACHE[path] = json.load(fh)
+  return _INDEX_CACHE[path]
+
+
+def search(query: str, k: int = 8, path_filter: str = "", index_path: str = INDEX_PATH) -> list[dict]:
+  """BM25 over passages, plus a phrase bonus and a bonus for every number of the query found verbatim."""
+  import math
+
+  ix = load_index(index_path)
+  n, avgdl = len(ix["chunks"]), ix["avgdl"] or 1.0
+  q = [t for t in tokens(query) if len(t) > 1 or t.isdigit()]
+  scores: dict = collections.defaultdict(float)
+  for term in set(q):
+    plist = ix["postings"].get(term)
+    if not plist:
+      continue
+    idf = math.log(1 + (n - len(plist) + 0.5) / (len(plist) + 0.5))
+    for cid, tf in plist:
+      dl = ix["lengths"][cid]
+      scores[cid] += idf * tf * 2.2 / (tf + 1.2 * (0.25 + 0.75 * dl / avgdl))
+  phrase = " ".join(tokens(query))
+  nums = [t for t in q if re.match(r"^\d+(\.\d+)?$", t) and len(t) >= 2]
+  ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)[: max(50, k * 6)]
+  hits = []
+  for cid, s in ranked:
+    ch = ix["chunks"][cid]
+    doc = ix["docs"][ch["d"]]
+    if path_filter and path_filter.lower() not in doc["path"].lower():
+      continue
+    body = " ".join(tokens(ch["text"]))
+    if len(q) >= 2 and phrase and phrase in body:
+      s += 3.0
+    s += 0.7 * sum(1 for x in nums if re.search(r"\b" + re.escape(x) + r"\b", body))
+    hits.append((s, cid))
+  hits.sort(reverse=True)
+  out, seen = [], set()
+  for s, cid in hits:
+    ch = ix["chunks"][cid]
+    doc = ix["docs"][ch["d"]]
+    key = hash(ch["text"].strip()[:400])
+    if key in seen:
+      continue
+    seen.add(key)
+    fresh = 0.8 if doc.get("family_size", 1) == 1 else (1.0 if doc.get("latest") else 0.3)
+    out.append({"path": doc["path"], "loc": ch["loc"], "score": round(s, 3), "text": ch["text"][:CHUNK_CHARS],
+                "revision": doc.get("revision", ""), "status": doc.get("status", ""), "date": doc.get("date", ""),
+                "confidence": confidence_of(doc.get("status", "")), "freshness": fresh,
+                "family_size": doc.get("family_size", 1), "latest": doc.get("latest", True)})
+    if len(out) >= k:
+      break
+  return out
+
+
+def search_text(hits: list[dict]) -> str:
+  if not hits:
+    return "no passage matches; try other words (codes, item numbers, quantities) or inspect the files directly"
+  parts = []
+  for h in hits:
+    meta = [h["path"]] + [x for x in (h["loc"], h["revision"] and f"rev {h['revision']}", h["status"], h["date"]) if x]
+    if h["family_size"] > 1:
+      meta.append("latest version" if h["latest"] else "OLDER VERSION: a newer one exists")
+    parts.append(f"[{h['score']:.1f} | {' | '.join(meta)}]\n{h['text'].strip()}")
+  return "\n\n".join(parts)
+
+
+# --------------------------------------------------------------------------- P2 context check
+
+NUM_UNIT_RE = re.compile(r"(?<![\w.])(\d+(?:\.\d+)?)\s*(%|psf|psi|ksi|kpa|mpa|kn|kip|kips|lb|lbs|kg|t|mm|cm|m|ft|in|"
+                         r"kw|kva|mw|mva|kv|v|a|amps|hz|cfs|gpm|l/s|m3/s|°f|°c|f|c|days|day|weeks|minutes|min|"
+                         r"hours|hr|kcmil|awg|mm2|ohm|pcf|kcf|in\.|ft\.)\b", re.I)
+
+
+def context_check(instruction_path: str = "", terms_path: str = "", exclude_path: str = "",
+                  index_path: str = INDEX_PATH) -> str:
+  ix = load_index(index_path)
+  docs = ix["docs"]
+  lines = []
+  fam = collections.defaultdict(list)
+  for d in docs:
+    fam[d["family"]].append(d)
+  multi = [m for m in fam.values() if len(m) > 1]
+  if multi:
+    lines.append(f"Document families with several versions ({len(multi)}):")
+    for m in sorted(multi, key=lambda m: -len(m))[:15]:
+      latest = next((d for d in m if d.get("latest")), m[0])
+      others = [d for d in m if d is not latest]
+      desc = lambda d: f"{d['path']}" + "".join(f" [{x}]" for x in (d.get("revision") and "rev " + d["revision"], d.get("status"), d.get("date")) if x)
+      lines.append(f"- latest: {desc(latest)}; older: " + "; ".join(desc(d) for d in others[:4]))
+  flagged = [d for d in docs if d.get("status") in ("superseded", "void", "withdrawn", "obsolete", "draft", "preliminary",
+                                                     "not for construction")]
+  if flagged:
+    lines.append(f"Documents marked superseded, void, draft or preliminary ({len(flagged)}):")
+    lines += [f"- {d['path']} [{d['status']}]" for d in flagged[:15]]
+  if instruction_path and os.path.exists(instruction_path):
+    text = open(instruction_path, errors="replace").read()
+    names = set()
+    produce = re.compile(r"output|submission|deliver|produce|create|prepare|return|package|zip|write|include|"
+                         r"provide|submit|generate|save|export|draft|issue|send", re.I)
+    for m in re.finditer(r"([\w/\-. ()]*?([\w\-.()]+\.(?:pdf|docx|xlsx|xlsm|csv|dxf|dwg|ifc|zip|json|txt|md|pptx)))\b", text, re.I):
+      full, base = m.group(1), m.group(2)
+      # the sentence that names the file: a name in "write X and Y" is an output, in "see also Z" an input
+      start = max(text.rfind(". ", 0, m.start(2)), text.rfind("\n", 0, m.start(2)), 0)
+      ends = [i for i in (text.find(". ", m.end(2)), text.find("\n", m.end(2))) if i != -1]
+      path_part = full[full.rfind(" ") + 1:]  # the path the name is written with, not the words before it
+      if produce.search(path_part) or produce.search(text[start:min(ends) if ends else len(text)]):
+        continue
+      names.add(base.strip(" ("))
+    have = {os.path.basename(d["path"]).lower() for d in docs}
+    for root in ix.get("roots", []):
+      for _, _, fs in os.walk(root):
+        have.update(f.lower() for f in fs)
+    exclude = set()
+    if exclude_path and os.path.exists(exclude_path):
+      for line in open(exclude_path, errors="replace").read().splitlines():
+        exclude.update(x.lower() for x in re.findall(r"[\w\-.()]+\.\w{2,5}", line))
+    missing = sorted(n for n in names if n.lower() not in have and n.lower() not in exclude)
+    if missing:
+      lines.append("Files the task names that are not in the workspace (an input among them is missing; ignore any"
+                   " you are asked to create):")
+      lines += [f"- {n}" for n in missing[:20]]
+  if terms_path and os.path.exists(terms_path):
+    conflicts = []
+    for term in [t.strip() for t in open(terms_path, errors="replace").read().splitlines() if t.strip()][:30]:
+      words = [w for w in tokens(term) if not w.replace(".", "").isdigit()]
+      if len(words) < 2:
+        continue
+      phrase = re.compile(r"\W+".join(re.escape(w) for w in words), re.I)
+      values = collections.defaultdict(set)
+      for h in search(term, k=8, index_path=index_path):
+        for m in list(phrase.finditer(h["text"]))[:3]:
+          for num, unit in NUM_UNIT_RE.findall(h["text"][m.end():m.end() + 60]):
+            if float(num) > 0:
+              values[unit.lower().rstrip(".")].add((float(num), h["path"], h["revision"]))
+      for unit, vals in values.items():
+        distinct = {v for v, _, _ in vals}
+        sources = {p for _, p, _ in vals}
+        if 1 < len(distinct) <= 4 and len(sources) > 1:
+          shown = sorted(vals)[:4]
+          conflicts.append(f"- '{term[:60]}': " + "; ".join(
+              f"{v:g} {unit} in {os.path.basename(p)}{' rev ' + r if r else ''}" for v, p, r in shown))
+          break
+    if conflicts:
+      lines.append("Possible conflicts between sources (same quantity, different values; check them):")
+      lines += conflicts[:12]
+  return "\n".join(lines) or "no revision families, flagged documents, missing named files or value conflicts found"
+
+
+# --------------------------------------------------------------------------- P5 deliverable checks
+
+PLACEHOLDER_RE = re.compile(r"\b(TBD|TBC|TODO|FIXME|XXX+)\b|lorem ipsum|\[\s*insert|<\s*insert|\?\?\?|placeholder|"
+                            r"to be determined|to be confirmed|\[\s*(?:value|name|date|number)\s*\]", re.I)
+PRODUCT_TYPES = ("IFCWALL", "IFCWALLSTANDARDCASE", "IFCSLAB", "IFCCOLUMN", "IFCBEAM", "IFCMEMBER", "IFCPLATE",
+                 "IFCFOOTING", "IFCPILE", "IFCROOF", "IFCSTAIR", "IFCRAMP", "IFCRAILING", "IFCCOVERING", "IFCDOOR",
+                 "IFCWINDOW", "IFCBUILDINGELEMENTPROXY", "IFCSPACE", "IFCFLOWSEGMENT", "IFCFLOWFITTING",
+                 "IFCFLOWTERMINAL", "IFCDISTRIBUTIONELEMENT", "IFCPIPESEGMENT", "IFCDUCTSEGMENT",
+                 "IFCCABLECARRIERSEGMENT", "IFCCABLESEGMENT", "IFCFURNISHINGELEMENT", "IFCGEOGRAPHICELEMENT",
+                 "IFCCIVILELEMENT", "IFCELEMENTASSEMBLY", "IFCTRANSPORTELEMENT", "IFCEARTHWORKSFILL",
+                 "IFCSHADINGDEVICE", "IFCCHIMNEY", "IFCCURTAINWALL")
+
+
+def step_args(args: str) -> list[str]:
+  """Top-level attributes of a STEP entity's argument list."""
+  out, depth, cur, quoted = [], 0, [], False
+  i = 0
+  while i < len(args):
+    ch = args[i]
+    if quoted:
+      cur.append(ch)
+      if ch == "'":
+        if i + 1 < len(args) and args[i + 1] == "'":
+          cur.append("'")
+          i += 1
+        else:
+          quoted = False
+    elif ch == "'":
+      quoted = True
+      cur.append(ch)
+    elif ch == "(":
+      depth += 1
+      cur.append(ch)
+    elif ch == ")":
+      depth -= 1
+      cur.append(ch)
+    elif ch == "," and depth == 0:
+      out.append("".join(cur).strip())
+      cur = []
+    else:
+      cur.append(ch)
+    i += 1
+  out.append("".join(cur).strip())
+  return out
+
+
+def check_ifc(path: str, r: dict) -> None:
+  try:
+    import ifcopenshell  # type: ignore
+
+    f = ifcopenshell.open(path)
+    spatial = ("IfcSite", "IfcBuilding", "IfcBuildingStorey", "IfcProject", "IfcFacility", "IfcFacilityPart")
+    products = [e for e in f.by_type("IfcProduct") if not any(e.is_a(t) for t in spatial)]
+    bare = [e for e in products if getattr(e, "Representation", None) is None]
+    r["info"].append(f"IFC {f.schema}: {len(products)} products")
+    if not products:
+      r["errors"].append("no building elements (IfcProduct) in the model")
+    if bare:
+      r["errors"].append(f"{len(bare)} of {len(products)} products have no geometric Representation (e.g. "
+                         + ", ".join(f"{e.is_a()} {getattr(e, 'Name', '') or '#' + str(e.id())}" for e in bare[:5]) + ")")
+    return
+  except ImportError:
+    pass
+  except Exception as exc:  # pylint: disable=broad-except
+    r["errors"].append(f"does not open with ifcopenshell: {type(exc).__name__}: {exc}"[:300])
+    return
+  text = open(path, errors="replace").read()
+  if "ISO-10303-21" not in text[:200]:
+    r["errors"].append("not a STEP/IFC file (no ISO-10303-21 header)")
+    return
+  n, bare = 0, []
+  for m in re.finditer(r"#(\d+)\s*=\s*([A-Z0-9_]+)\((.*?)\);", text, re.S):
+    if m.group(2) in PRODUCT_TYPES:
+      n += 1
+      a = step_args(m.group(3))
+      if len(a) > 6 and a[6] in ("$", "*", ""):
+        bare.append(f"{m.group(2)} #{m.group(1)}")
+  r["info"].append(f"{n} building elements (text scan)")
+  if n == 0:
+    r["errors"].append("no building elements in the model")
+  if bare:
+    r["errors"].append(f"{len(bare)} of {n} elements have no geometric Representation ($): {', '.join(bare[:5])}")
+
+
+def check_xlsx(path: str, r: dict) -> None:
+  ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+  rns = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+  with zipfile.ZipFile(path) as z:
+    names = set(z.namelist())
+    shared = []
+    if "xl/sharedStrings.xml" in names:
+      for si in ET.fromstring(z.read("xl/sharedStrings.xml")).findall(ns + "si"):
+        shared.append("".join(t.text or "" for t in si.iter(ns + "t")))
+    wbx = ET.fromstring(z.read("xl/workbook.xml"))
+    rels = {x.get("Id"): x.get("Target") for x in ET.fromstring(z.read("xl/_rels/workbook.xml.rels"))}
+    sheets = wbx.find(ns + "sheets")
+    total_f = total_nocache = 0
+    for sh in sheets if sheets is not None else []:
+      target = rels.get(sh.get(rns + "id"), "").lstrip("/")
+      target = target if target.startswith("xl/") else "xl/" + target
+      if target not in names:
+        continue
+      root = ET.fromstring(z.read(target))
+      cols = collections.defaultdict(lambda: {"num": 0, "text": []})
+      cells = errs = nocache = formulas = 0
+      ph = []
+      for c in root.iter(ns + "c"):
+        ref, t = c.get("r", ""), c.get("t")
+        f, v = c.find(ns + "f"), c.find(ns + "v")
+        val = v.text if v is not None else None
+        if t == "s" and val is not None:
+          val = shared[int(val)] if int(val) < len(shared) else ""
+        elif t == "inlineStr":
+          val = "".join(x.text or "" for x in c.iter(ns + "t"))
+        if f is not None:
+          formulas += 1
+          if val in (None, ""):
+            nocache += 1
+        if val in (None, "") and f is None:
+          continue
+        cells += 1
+        if t == "e" or (isinstance(val, str) and val.startswith("#") and val.rstrip("!?/0").upper() in
+                        ("#REF", "#DIV", "#VALUE", "#NAME", "#N/A", "#NUM", "#NULL", "#SPILL", "#CALC")):
+          errs += 1
+        col = re.sub(r"\d", "", ref)
+        if t in (None, "n") and val not in (None, ""):
+          cols[col]["num"] += 1
+        elif isinstance(val, str) and val.strip():
+          cols[col]["text"].append((ref, val.strip()))
+          if PLACEHOLDER_RE.search(val):
+            ph.append(f"{ref}={val.strip()[:30]}")
+      sname = sh.get("name")
+      total_f += formulas
+      total_nocache += nocache
+      r["info"].append(f"sheet {sname!r}: {cells} filled cells, {formulas} formulas")
+      if cells == 0:
+        r["warnings"].append(f"sheet {sname!r} is empty")
+      if errs:
+        r["errors"].append(f"sheet {sname!r}: {errs} cells hold Excel errors (#REF!, #DIV/0!, #VALUE!, ...)")
+      if ph:
+        r["errors"].append(f"sheet {sname!r}: placeholders in {len(ph)} cells: {', '.join(ph[:6])}")
+      for col, s in cols.items():
+        body = s["text"][1:] if s["text"] else []
+        if s["num"] >= 8 and body and s["num"] / (s["num"] + len(body)) >= 0.8:
+          r["warnings"].append(f"sheet {sname!r} column {col}: text in a numeric column: "
+                               + ", ".join(f"{a}={b[:20]}" for a, b in body[:5]))
+    if total_nocache:
+      r["warnings"].append(f"{total_nocache} of {total_f} formulas have no cached value: a reader that does not "
+                           "recalculate sees empty cells (recalculate with libreoffice --headless --convert-to xlsx, or "
+                           "also write the values)")
+
+
+def check_docx(path: str, r: dict) -> None:
+  w = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+  with zipfile.ZipFile(path) as z:
+    root = ET.fromstring(z.read("word/document.xml"))
+  paras, heads, empty_cells, cells = [], [], 0, 0
+  for p in root.iter(w + "p"):
+    text = "".join(t.text or "" for t in p.iter(w + "t"))
+    style = p.find(f"{w}pPr/{w}pStyle")
+    if style is not None and "heading" in (style.get(w + "val") or "").lower() and text.strip():
+      heads.append(text.strip()[:60])
+    if text.strip():
+      paras.append(text)
+  for tc in root.iter(w + "tc"):
+    cells += 1
+    if not "".join(t.text or "" for t in tc.iter(w + "t")).strip():
+      empty_cells += 1
+  text = "\n".join(paras)
+  words = len(text.split())
+  r["info"].append(f"{words} words, {len(paras)} paragraphs, {len(heads)} headings"
+                   + (f" ({'; '.join(heads[:8])})" if heads else "") + f", {cells} table cells")
+  if words < 30:
+    r["errors"].append(f"almost no text ({words} words)")
+  ph = sorted({m.group(0) for m in PLACEHOLDER_RE.finditer(text)})
+  if ph:
+    r["errors"].append(f"placeholder text: {', '.join(ph[:8])}")
+  if cells and empty_cells / cells > 0.3:
+    r["warnings"].append(f"{empty_cells} of {cells} table cells are empty")
+
+
+def check_text(path: str, r: dict, data: bytes) -> None:
+  text = data.decode("utf-8", "replace")
+  ext = os.path.splitext(path)[1].lower()
+  if ext == ".py":
+    try:
+      compile(text, path, "exec")
+      r["info"].append(f"python: {len(text.splitlines())} lines, compiles")
+    except SyntaxError as exc:
+      r["errors"].append(f"python syntax error line {exc.lineno}: {exc.msg}")
+    return
+  if ext == ".json":
+    try:
+      json.loads(text)
+      r["info"].append("valid JSON")
+    except ValueError as exc:
+      r["errors"].append(f"invalid JSON: {exc}")
+  if ext in (".csv", ".tsv"):
+    import csv
+    import io
+
+    rows = list(csv.reader(io.StringIO(text), delimiter="\t" if ext == ".tsv" else ","))
+    widths = collections.Counter(len(x) for x in rows if x)
+    empty = sum(1 for x in rows[1:] for c in x if not c.strip())
+    r["info"].append(f"{len(rows)} rows; column counts {dict(widths.most_common(3))}")
+    if len(widths) > 1:
+      r["warnings"].append(f"rows have different column counts: {dict(widths.most_common(4))}")
+    if empty:
+      r["warnings"].append(f"{empty} empty cells below the header")
+  ph = sorted({m.group(0) for m in PLACEHOLDER_RE.finditer(text)})
+  if ph:
+    r["errors" if ext in (".csv", ".tsv", ".json") else "warnings"].append(f"placeholder text: {', '.join(ph[:8])}")
+  if ext in (".md", ".txt") and len(text.split()) < 30:
+    r["warnings"].append(f"almost no text ({len(text.split())} words)")
+
+
+def check_file(path: str, r: dict) -> None:
+  ext = os.path.splitext(path)[1].lower()
+  size = os.path.getsize(path)
+  r["info"].append(f"{human(size)}")
+  if size == 0:
+    r["errors"].append("empty file")
+    return
+  with open(path, "rb") as fh:
+    head = fh.read(8)
+  if ext in (".xlsx", ".xlsm", ".docx", ".pptx", ".zip") and not head.startswith(b"PK"):
+    r["errors"].append(f"not a zip-based {ext} file (starts with {head!r})")
+    return
+  try:
+    if ext in (".xlsx", ".xlsm"):
+      check_xlsx(path, r)
+    elif ext == ".docx":
+      check_docx(path, r)
+    elif ext == ".pptx":
+      with zipfile.ZipFile(path) as z:
+        n = len([x for x in z.namelist() if re.match(r"ppt/slides/slide\d+\.xml", x)])
+      r["info"].append(f"{n} slides")
+      if n == 0:
+        r["errors"].append("no slides")
+    elif ext == ".pdf":
+      if not head.startswith(b"%PDF"):
+        r["errors"].append("not a PDF (no %PDF header)")
+      else:
+        text = pdf(path, "1-3")
+        chars = len(re.sub(r"## page \d+|\d+ pages|\(no text layer\)", "", text).strip())
+        r["info"].append(text.split("\n", 1)[0][:40])
+        if chars < 50:
+          r["warnings"].append("little or no extractable text on the first pages")
+    elif ext == ".ifc":
+      check_ifc(path, r)
+    elif ext == ".dxf":
+      try:
+        import ezdxf  # type: ignore
+
+        doc = ezdxf.readfile(path)
+        n = len(doc.modelspace())
+        r["info"].append(f"DXF {doc.dxfversion}: {n} modelspace entities, {len(doc.layers)} layers")
+        if n == 0:
+          r["errors"].append("the drawing has no entities in modelspace")
+      except ImportError:
+        text = open(path, errors="replace").read()
+        if "ENTITIES" not in text:
+          r["errors"].append("no ENTITIES section")
+    elif ext in (".py", ".json", ".csv", ".tsv", ".md", ".txt", ".xml", ".html", ".yaml", ".yml"):
+      with open(path, "rb") as fh:
+        check_text(path, r, fh.read(5_000_000))
+  except zipfile.BadZipFile as exc:
+    r["errors"].append(f"corrupt archive: {exc}")
+  except Exception as exc:  # pylint: disable=broad-except
+    r["errors"].append(f"does not open: {type(exc).__name__}: {exc}"[:300])
+
+
+def input_hashes(roots: list[str], skip: str) -> dict:
+  import hashlib
+
+  by_size = collections.defaultdict(list)
+  for root in roots:
+    for dirpath, dirnames, filenames in os.walk(root):
+      dirnames[:] = [d for d in dirnames if d not in NOISE_DIRS]
+      if skip and os.path.realpath(dirpath).startswith(os.path.realpath(skip)):
+        continue
+      for f in filenames:
+        p = os.path.join(dirpath, f)
+        try:
+          by_size[os.path.getsize(p)].append(p)
+        except OSError:
+          pass
+
+  def digest(p):
+    with open(p, "rb") as fh:
+      return hashlib.sha1(fh.read()).hexdigest()
+
+  return {"by_size": by_size, "digest": digest}
+
+
+def check_paths(paths: list[str], roots: list[str]) -> dict:
+  import shutil
+  import tempfile
+
+  results = []
+
+  def one(path, label, inputs, skip):
+    r = {"path": label, "errors": [], "warnings": [], "info": []}
+    if not os.path.exists(path):
+      r["errors"].append("does not exist")
+      results.append(r)
+      return
+    if os.path.isdir(path):
+      files = [os.path.join(d, f) for d, _, fs in os.walk(path) for f in fs]
+      r["info"].append(f"directory with {len(files)} files")
+      if not files:
+        r["errors"].append("empty directory")
+      results.append(r)
+      for f in sorted(files)[:60]:
+        one(f, f, inputs, skip)
+      return
+    check_file(path, r)
+    if inputs and os.path.getsize(path) > 0:
+      same = [p for p in inputs["by_size"].get(os.path.getsize(path), []) if os.path.realpath(p) != os.path.realpath(path)]
+      if same:
+        mine = inputs["digest"](path)
+        twin = next((p for p in same if inputs["digest"](p) == mine), None)
+        if twin:
+          (r["errors"] if path.lower().endswith((".docx", ".xlsx", ".xlsm")) else r["warnings"]).append(
+              f"byte-identical to the input {twin}: still the template or an unchanged copy?")
+    results.append(r)
+    if path.lower().endswith(".zip") and not r["errors"]:
+      tmp = tempfile.mkdtemp(prefix="plecheck")
+      try:
+        with zipfile.ZipFile(path) as z:
+          bad = z.testzip()
+          if bad:
+            r["errors"].append(f"corrupt member {bad}")
+          members = [m for m in z.infolist() if not m.is_dir()]
+          r["info"].append(f"{len(members)} members: " + ", ".join(m.filename for m in members[:20]))
+          if not members:
+            r["errors"].append("empty archive")
+          for m in members[:40]:
+            if m.file_size > 50_000_000 or ".." in m.filename or m.filename.startswith("/"):
+              continue
+            dest = z.extract(m, tmp)
+            one(dest, f"{label}!{m.filename}", None, skip)
+      finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+  for p in paths:
+    one(p, p, input_hashes(roots, p) if roots else None, p)
+  return {"files": results, "errors": sum(len(r["errors"]) for r in results),
+          "warnings": sum(len(r["warnings"]) for r in results)}
+
+
+def check_text_report(rep: dict) -> str:
+  lines = [f"{rep['errors']} errors, {rep['warnings']} warnings"]
+  for r in rep["files"]:
+    lines.append(f"{r['path']}: {'; '.join(r['info'])}")
+    lines += [f"  ERROR {e}" for e in r["errors"]]
+    lines += [f"  WARN  {w}" for w in r["warnings"]]
+  return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------- P4 snapshot / restore
+
+SNAP_DIR = os.path.join(TOOL_HOME, "snap")
+
+
+def snapshot(action: str, name: str, paths: list[str]) -> str:
+  import shutil
+
+  base = os.path.join(SNAP_DIR, name)
+  if action == "save":
+    shutil.rmtree(base, ignore_errors=True)
+    os.makedirs(base)
+    manifest = []
+    for i, p in enumerate(paths):
+      entry = {"path": p, "existed": os.path.exists(p), "dir": os.path.isdir(p), "copy": os.path.join(base, str(i))}
+      if entry["dir"]:
+        shutil.copytree(p, entry["copy"], symlinks=True)
+      elif entry["existed"]:
+        shutil.copy2(p, entry["copy"])
+      manifest.append(entry)
+    with open(os.path.join(base, "manifest.json"), "w") as fh:
+      json.dump(manifest, fh)
+    return f"saved {sum(e['existed'] for e in manifest)} of {len(manifest)} paths as {name!r}"
+  if action == "restore":
+    with open(os.path.join(base, "manifest.json")) as fh:
+      manifest = json.load(fh)
+    for e in manifest:
+      p = e["path"]
+      if os.path.isdir(p) and not os.path.islink(p):
+        shutil.rmtree(p)
+      elif os.path.lexists(p):
+        os.remove(p)
+      if e["dir"]:
+        shutil.copytree(e["copy"], p, symlinks=True)
+      elif e["existed"]:
+        os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
+        shutil.copy2(e["copy"], p)
+    return f"restored {len(manifest)} paths from {name!r}"
+  return f"unknown snapshot action {action!r} (save|restore)"
+
+
 def main(argv: list[str]) -> int:
   if not argv:
     out(__doc__, MAX_CHARS)
@@ -468,6 +1207,29 @@ def main(argv: list[str]) -> int:
       text = pylibs()
     elif cmd == "deliverables":
       text = deliverables(args[0])
+    elif cmd == "index":
+      secs = float(args[args.index("--seconds") + 1]) if "--seconds" in args else 240
+      roots = [a for i, a in enumerate(args) if not a.startswith("--") and (i == 0 or args[i - 1] != "--seconds")]
+      text = build_index(roots or ["."], seconds=secs)
+    elif cmd == "search" and "--queries" in args:  # many queries, one index load: JSON list of hit lists
+      k = int(args[args.index("--k") + 1]) if "--k" in args else 5
+      queries = [q for q in open(args[args.index("--queries") + 1], errors="replace").read().splitlines() if q.strip()]
+      text = json.dumps([search(q, k=k) for q in queries])
+    elif cmd == "search":
+      k = int(args[args.index("--k") + 1]) if "--k" in args else 8
+      flt = args[args.index("--path") + 1] if "--path" in args else ""
+      hits = search(args[0], k=k, path_filter=flt)
+      text = json.dumps(hits) if "--json" in args else search_text(hits)
+    elif cmd == "context":
+      opt = lambda flag: args[args.index(flag) + 1] if flag in args else ""
+      text = context_check(opt("--instruction"), opt("--terms"), opt("--exclude"))
+    elif cmd == "check":
+      roots = args[args.index("--roots") + 1].split(",") if "--roots" in args else []
+      paths = [a for i, a in enumerate(args) if not a.startswith("--") and (i == 0 or args[i - 1] != "--roots")]
+      rep = check_paths(paths, [r for r in roots if r])
+      text = json.dumps(rep) if "--json" in args else check_text_report(rep)
+    elif cmd == "snapshot":
+      text = snapshot(args[0], args[1], args[2:])
     else:
       text = f"unknown command {cmd!r}\n{__doc__}"
   except Exception as exc:  # pylint: disable=broad-except
