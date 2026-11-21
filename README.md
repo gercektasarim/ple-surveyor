@@ -49,6 +49,7 @@ ImportError. Commands: `tree`, `inspect`, `xlsx [--formulas]`, `docx`, `pdf [--p
 | `REASONING_EFFORT` | model's highest | `low`/`medium`/`high`/`max` |
 | `MAX_OUTPUT_TOKENS` | `32000` | Output cap per call |
 | `COMPACT_AT_TOKENS` | `150000` | Prompt size that triggers compaction |
+| `TOKEN_BUDGET` | `0` (no cap) | Prompt + completion tokens one task may spend; split across phases like the clock, and it lowers the compaction threshold to budget/30 |
 | `VISION` | `auto` | `off` never offers `view_image`; `auto` drops it when the endpoint refuses images |
 | `MAX_FIX_ROUNDS` | `2` | Verify-and-fix rounds |
 | `PLAN_SHARE` / `CHECK_SHARE` | `0.08` / `0.22` | Clock share for planning / reserved for verification |

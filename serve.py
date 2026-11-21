@@ -39,7 +39,14 @@ compaction, deadline-aware retries). What it adds, each switchable through
 
 Environment: `MODEL_NAME`, `MODEL_BASE_URL`, `MODEL_API_KEY` (set by the
 evaluator); optional `PHASES`, `REASONING_EFFORT`, `MAX_OUTPUT_TOKENS`,
-`COMPACT_AT_TOKENS`, `VISION`, `MAX_FIX_ROUNDS`, `PLAN_SHARE`, `CHECK_SHARE`.
+`COMPACT_AT_TOKENS`, `VISION`, `MAX_FIX_ROUNDS`, `PLAN_SHARE`, `CHECK_SHARE`,
+`TOKEN_BUDGET` (prompt + completion tokens one task may spend; 0 = no cap).
+
+The token budget is split like the clock: the planner may use `PLAN_SHARE` of
+it, the worker stops when `CHECK_SHARE` is left, and every step wraps up
+instead of starting a call it cannot pay for. With a budget set, the prompt is
+compacted early enough that the budget buys at least `BUDGET_CALLS` full-size
+calls, since re-sent context, not output, is what a long tool loop pays for.
 """
 
 from __future__ import annotations
@@ -70,6 +77,11 @@ RESPONSES_ONLY = re.compile(
 )
 CACHE_MARK = "claude" in MODEL.lower()
 COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "150000"))
+TOKEN_BUDGET = int(float(os.environ.get("TOKEN_BUDGET", "0") or 0))  # per task; 0 = no cap
+BUDGET_CALLS = 30  # full-size calls the budget must be able to pay for
+MIN_COMPACT_AT = 24000
+if TOKEN_BUDGET:
+  COMPACT_AT_TOKENS = min(COMPACT_AT_TOKENS, max(MIN_COMPACT_AT, TOKEN_BUDGET // BUDGET_CALLS))
 TOOL_RESULT_CHARS = 30_000
 DIRECT_MCP_CHARS = 40_000
 MAX_TOOLS = 128
@@ -77,6 +89,8 @@ KEEP_RECENT_RESULTS = 12
 KEEP_RECENT_IMAGES = 2
 FINISH_MARGIN_SEC = 180
 RETRY_WAITS = (5, 15, 30, 60, 120)
+# a 429 is the endpoint asking for patience (rate or concurrency cap), so it earns more, longer waits
+RATE_LIMIT_WAITS = (10, 20, 40, 60, 90, 120, 180, 240, 300, 300)
 CONTEXT_FULL = re.compile(
     r"context.?(length|window|size|limit)|maximum context|too many"
     r" tokens|prompt is too long|maximum prompt length"
@@ -136,6 +150,7 @@ MAX_FIX_ROUNDS = int(os.environ.get("MAX_FIX_ROUNDS", "2"))
 PLAN_SHARE = float(os.environ.get("PLAN_SHARE", "0.08"))  # planner's share of the clock
 CHECK_SHARE = float(os.environ.get("CHECK_SHARE", "0.22"))  # time left when the worker stops
 MIN_STEP_SEC = 240  # a verify or fix step needs this long to be worth starting
+MIN_STEP_TOKENS = 40000  # ... and this many tokens
 IMAGE_MAX_SIDE = 1568  # pixels; larger drawings are downscaled before they are sent
 IMAGE_MAX_BYTES = 4_000_000
 TOOLS_DIR = "/tmp/.ple"
@@ -644,6 +659,10 @@ class Workspace:
     self.vision = VISION != "off"
     # endpoint quirks learned from 400 responses, shared by every role so each is paid for once
     self.quirks: dict[str, Any] = {}
+    self.spent = 0  # prompt + completion tokens billed so far, all roles
+
+  def tokens_left(self) -> int | None:
+    return TOKEN_BUDGET - self.spent if TOKEN_BUDGET else None
 
   async def setup(self) -> None:
     await self.connect_mcp()
@@ -796,6 +815,7 @@ class Agent:
       final: bool = False,
       name: str = "agent",
       wrap_up: str = "",
+      tokens_until: int = 0,
   ):
     self.wrap_up = wrap_up or (
         "Stop working now and answer with your final summary: what you delivered, where, the key results with"
@@ -805,6 +825,7 @@ class Agent:
     self.session = ws.session
     self.tools = list(tools)
     self.until = until  # the step wraps up when this many seconds are left on the task clock
+    self.tokens_until = tokens_until  # ... or when this many tokens are left in the task's budget
     self.final = final
     self.name = name
     self.messages: list[dict[str, Any]] = [
@@ -836,6 +857,9 @@ class Agent:
       left = self.session.time_left()
       if left is not None and left < self.until:
         return await self.finish("Time is up for this step.")
+      if self.out_of_tokens():
+        await self.session.log(f"{self.name}: token budget for this step is used up ({self.ws.spent} spent)")
+        return await self.finish("The token budget for this step is used up.")
       try:
         reply = await self.complete(head=head)
       except OutOfTime:
@@ -876,11 +900,31 @@ class Agent:
       left = self.session.time_left()
       if left is not None:
         self.messages[-1]["content"] += f"\n[{int(max(0, left - self.until) // 60)} minutes left for this step]"
+      calls_left = self.calls_left()
+      if calls_left is not None and calls_left <= 12:
+        self.messages[-1]["content"] += (
+            f"\n[token budget: about {calls_left} more tool calls in this step; finish the deliverables first]"
+        )
       if self.pending_images:
         self.messages.extend(self.pending_images)
         self.pending_images = []
       if self.prompt_tokens > self.compact_at():
         await self.compact()
+
+  def step_tokens(self) -> int | None:
+    left = self.ws.tokens_left()
+    return None if left is None else left - self.tokens_until
+
+  def out_of_tokens(self) -> bool:
+    """True when the next call (the prompt as it stands plus a reply) no longer fits this step's tokens."""
+    room = self.step_tokens()
+    return room is not None and room < (self.prompt_tokens or self.estimate_prompt_tokens()) + MIN_OUTPUT
+
+  def calls_left(self) -> int | None:
+    room = self.step_tokens()
+    if room is None:
+      return None
+    return max(0, room // max(1, (self.prompt_tokens or self.estimate_prompt_tokens()) + 1500))
 
   async def finish(self, why: str) -> str:
     self.messages.append({
@@ -899,7 +943,7 @@ class Agent:
 
   async def complete(self, tool_choice: str = "auto", reserve: float | None = None, head: str | None = None) -> Reply:
     reserve = self.until if reserve is None else reserve
-    waits = iter(RETRY_WAITS)
+    waits, patient = iter(RETRY_WAITS), False
     while True:
       try:
         reply = await self.stream(self.messages, tool_choice, reserve, head)
@@ -912,6 +956,8 @@ class Agent:
           continue
         if not (exc.status_code in (408, 409, 429) or exc.status_code >= 500):
           raise
+        if exc.status_code == 429 and not patient:
+          waits, patient = iter(RATE_LIMIT_WAITS), True
         failure = exc
       except StreamBadRequest as exc:
         if await self.remedy(str(exc)):
@@ -1135,6 +1181,7 @@ class Agent:
   async def record(self, reply: Reply) -> None:
     if reply.usage is None:
       self.prompt_tokens = self.estimate_prompt_tokens()
+      self.ws.spent += self.prompt_tokens + (len(reply.text) + len(reply.reasoning)) // 4
       return
     self.prompt_tokens = reply.usage.prompt_tokens or 0
     await self.report(reply)
@@ -1144,6 +1191,7 @@ class Agent:
     if usage is None:
       return
     cached = getattr(getattr(usage, "prompt_tokens_details", None), "cached_tokens", 0) or 0
+    self.ws.spent += (usage.prompt_tokens or 0) + (usage.completion_tokens or 0)
     await self.session.usage(MODEL, usage.prompt_tokens or 0, usage.completion_tokens or 0, cached)
 
   # ---- tools ---------------------------------------------------------------
@@ -1352,8 +1400,17 @@ async def solve(session: taskbridge.Session) -> str:
     """Seconds left on the clock when `share` of the total time remains."""
     return finish_margin if total is None else max(finish_margin, total * share)
 
-  def time_for(until: float) -> bool:
-    left = session.time_left()
+  # the wrap-up call of the last step must still be affordable: one compacted prompt plus a reply
+  token_margin = min(TOKEN_BUDGET // 10, COMPACT_AT_TOKENS + 4000) if TOKEN_BUDGET else 0
+
+  def tokens_at(share: float) -> int:
+    """Tokens left in the budget when `share` of it remains (never less than the wrap-up margin)."""
+    return max(token_margin, int(TOKEN_BUDGET * share)) if TOKEN_BUDGET else 0
+
+  def time_for(until: float, tokens_until: int = 0) -> bool:
+    left, tokens = session.time_left(), ws.tokens_left()
+    if tokens is not None and tokens - tokens_until < MIN_STEP_TOKENS:
+      return False
     return left is None or left - until >= MIN_STEP_SEC
 
   task = session.instruction
@@ -1366,15 +1423,17 @@ async def solve(session: taskbridge.Session) -> str:
   fmt = dict(workdir=session.workdir, mcp=ws.mcp_note)
 
   plan = ""
-  if "plan" in PHASES and time_for(left_at(1 - PLAN_SHARE)):
+  if "plan" in PHASES and time_for(left_at(1 - PLAN_SHARE), tokens_at(1 - PLAN_SHARE)):
     planner = Agent(
         ws, PLANNER_SYSTEM.format(**fmt), task, role_tools(ws, write=False), left_at(1 - PLAN_SHARE), name="planner",
+        tokens_until=tokens_at(1 - PLAN_SHARE),
         wrap_up="Stop inspecting and reply now with the deliverable contract from what you have seen so far; mark"
         " anything you could not check as 'to confirm'.",
     )
     plan = await planner.run()
     await session.log(f"plan ({planner.calls} calls): {plan[:1500]}")
 
+  checks = "verify" in PHASES or "audit" in PHASES
   worker_task = f"{task}\n\n## Deliverable contract (from the planner)\n{plan}" if plan else task
   worker = Agent(
       ws,
@@ -1387,9 +1446,10 @@ async def solve(session: taskbridge.Session) -> str:
       ),
       worker_task,
       role_tools(ws, write=True),
-      left_at(CHECK_SHARE) if ("verify" in PHASES or "audit" in PHASES) else finish_margin,
+      left_at(CHECK_SHARE) if checks else finish_margin,
       final=True,
       name="worker",
+      tokens_until=tokens_at(CHECK_SHARE) if checks else token_margin,
   )
   summary = await worker.run()
   await session.log(f"worker done ({worker.calls} calls)")
@@ -1397,19 +1457,20 @@ async def solve(session: taskbridge.Session) -> str:
   rounds = 0
   if "verify" in PHASES:
     for rounds in range(1, MAX_FIX_ROUNDS + 1):
-      if not time_for(left_at(CHECK_SHARE / 2)):
+      if not time_for(left_at(CHECK_SHARE / 2), tokens_at(CHECK_SHARE / 2)):
         break
       review = f"## Task\n{session.instruction}\n\n## Plan\n{plan or '(none)'}\n\n## The engineer's summary\n{summary}"
       verifier = Agent(
           ws, VERIFIER_SYSTEM.format(**fmt), review, role_tools(ws, write=False), left_at(CHECK_SHARE / 2), name=f"verifier{rounds}",
+          tokens_until=tokens_at(CHECK_SHARE / 2),
           wrap_up="Stop checking and reply now with the numbered list of gaps you have found so far, or the single"
           " word PASS if you found none.",
       )
       verdict = await verifier.run()
       await session.log(f"verifier {rounds} ({verifier.calls} calls): {verdict[:1500]}")
-      if verdict.strip("*_.# \r\n\t").upper() in ("", "PASS") or not time_for(finish_margin):
+      if verdict.strip("*_.# \r\n\t").upper() in ("", "PASS") or not time_for(finish_margin, token_margin):
         break
-      worker.until = finish_margin
+      worker.until, worker.tokens_until = finish_margin, token_margin
       worker.messages.append({
           "role": "user",
           "content": (
@@ -1420,7 +1481,7 @@ async def solve(session: taskbridge.Session) -> str:
       })
       summary = await worker.run() or summary
 
-  if "audit" in PHASES and time_for(finish_margin):
+  if "audit" in PHASES and time_for(finish_margin, token_margin):
     try:
       gaps = await ws.audit()
     except (taskbridge.TaskError, RuntimeError, ValueError) as exc:
@@ -1428,7 +1489,7 @@ async def solve(session: taskbridge.Session) -> str:
       await session.log(f"audit failed: {exc}")
     if gaps:
       await session.log(f"audit gaps:\n{gaps}")
-      worker.until = finish_margin
+      worker.until, worker.tokens_until = finish_margin, token_margin
       worker.messages.append({
           "role": "user",
           "content": (
@@ -1438,6 +1499,8 @@ async def solve(session: taskbridge.Session) -> str:
           ),
       })
       summary = await worker.run() or summary
+  if TOKEN_BUDGET:
+    await session.log(f"tokens: {ws.spent} of {TOKEN_BUDGET} budgeted")
   return summary or session.final_message
 
 
