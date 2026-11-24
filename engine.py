@@ -650,3 +650,127 @@ def log2_norm(scores: list[float]) -> list[float]:
     return []
   top = max(scores)
   return [0.0 if top <= 0 else math.log1p(max(0.0, s)) / math.log1p(top) for s in scores]
+
+
+# ---- pre-score: estimate the grade before delivery, with the competition's own formula -------------------------
+# Per deliverable item s = 0.4 p + 0.6 G O' (p: share of constraints met, G: 1 only if every hard constraint is
+# met, O': normalized design objective); the task score is the mean of s. The estimate is deliberately pessimistic:
+# a constraint counts as met only with evidence from the files, so "unknown" earns nothing.
+
+PRESCORE_SYSTEM = """You estimate, before delivery, the grade an engineering task's deliverables would get. You \
+do not have the grader and must not look for one: never open test, grader or answer files, only the task text and \
+the deliverables in {workdir}. Use the read-only tools to open the delivered files and check them.
+
+The grade works like this. Each deliverable item (a file, or a distinct part the task asks for) is scored
+  s = 0.4 * p + 0.6 * G * O'
+where p is the share of the item's constraints that are met, G is 1 only if every hard constraint (safety,
+feasibility, code limits, mandatory format) is met and 0 otherwise, and O' (0 to 1) is how close the design's
+objective (cost, weight, length, energy, ...) is to the best achievable, against a plain compliant design. An item
+the task gives no objective for has objective null. The task score is the mean of s over items; a missing or
+unreadable file scores 0 for its items.
+
+List every constraint the task states or clearly implies (values, units, clauses, templates, file formats, names
+and paths). For each, open the file and decide met "yes", "no" or "unknown"; "yes" needs evidence: what you read,
+where (file, sheet/cell, page, line). Be strict: a value you could not find is "unknown", not "yes".
+
+Reply with one JSON object:
+```json
+{{"items": [{{"deliverable": "path or part", "exists": true,
+  "constraints": [{{"text": "...", "hard": true, "met": "yes|no|unknown", "evidence": "file and place, what it shows",
+                    "fix": "what would make it met (empty if met)"}}],
+  "objective": {{"estimate": 0.5, "basis": "why this value; null estimate if the task sets no objective"}}}}]}}
+```"""
+
+
+def _met(v: Any) -> str:
+  v = _text(v, 12).lower()
+  return {"true": "yes", "met": "yes", "pass": "yes", "false": "no", "fail": "no"}.get(v, v if v in ("yes", "no") else "unknown")
+
+
+def parse_prescore(text: str) -> dict[str, Any]:
+  """The estimator's JSON to scored items. Never optimistic: 'yes' without evidence becomes 'unknown'."""
+  data = parse_json_block(text)
+  raw = data.get("items") if isinstance(data, dict) else data if isinstance(data, list) else None
+  items = []
+  for it in raw or []:
+    if not isinstance(it, dict):
+      continue
+    cons = []
+    for c in it.get("constraints") or []:
+      if isinstance(c, str):
+        c = {"text": c}
+      if not isinstance(c, dict) or not _text(c.get("text")):
+        continue
+      met, ev = _met(c.get("met")), _text(c.get("evidence"), 300)
+      if met == "yes" and not ev:
+        met = "unknown"
+      hard = c.get("hard", False)
+      cons.append({"text": _text(c.get("text"), 300), "hard": hard if isinstance(hard, bool) else str(hard).lower() == "true",
+                   "met": met, "evidence": ev, "fix": _text(c.get("fix"), 300)})
+    obj = it.get("objective") if isinstance(it.get("objective"), dict) else {}
+    est = obj.get("estimate")
+    try:
+      est = None if est is None else min(1.0, max(0.0, float(est)))
+    except (TypeError, ValueError):
+      est = None
+    exists = it.get("exists", True)
+    items.append({"deliverable": _text(it.get("deliverable"), 200) or "?", "constraints": cons[:40],
+                  "exists": exists if isinstance(exists, bool) else str(exists).lower() != "false",
+                  "objective": est, "objective_basis": _text(obj.get("basis"), 300)})
+  out = {"parsed": bool(items), "items": items[:20]}
+  out.update(prescore_value(out["items"]))
+  return out
+
+
+def item_score(it: dict[str, Any]) -> dict[str, float]:
+  cons = it["constraints"]
+  if not it["exists"]:
+    return {"s": 0.0, "p": 0.0, "G": 0.0, "O": 0.0}
+  p = sum(c["met"] == "yes" for c in cons) / len(cons) if cons else 0.0
+  g = 1.0 if all(c["met"] == "yes" for c in cons if c["hard"]) else 0.0
+  if it["objective"] is None:  # no objective: the item is graded on its constraints alone
+    return {"s": p * g + 0.4 * p * (1 - g), "p": p, "G": g, "O": 1.0}
+  o = it["objective"]
+  return {"s": 0.4 * p + 0.6 * g * o, "p": p, "G": g, "O": o}
+
+
+def prescore_value(items: list[dict[str, Any]]) -> dict[str, Any]:
+  """Mean item score, and the losses ranked by how many points fixing each would recover."""
+  if not items:
+    return {"score": 0.0, "losses": [], "hard_open": 0, "unknown": 0}
+  scores = [item_score(it) for it in items]
+  losses = []
+  n = len(items)
+  for it, sc in zip(items, scores):
+    if not it["exists"]:
+      losses.append((1.0 / n, f"{it['deliverable']}: missing or unreadable; produce it"))
+      continue
+    cons = it["constraints"]
+    k = max(1, len(cons))
+    hard_open = [c for c in cons if c["hard"] and c["met"] != "yes"]
+    for c in cons:
+      if c["met"] == "yes":
+        continue
+      gain = 0.4 / k
+      if c["hard"] and len(hard_open) == 1:  # the last open hard constraint also unlocks the objective term
+        gain += 0.6 * sc["O"]
+      elif c["hard"]:
+        gain += 0.6 * sc["O"] / len(hard_open)
+      what = f"{it['deliverable']}: {'HARD ' if c['hard'] else ''}{c['text']} ({c['met']})"
+      losses.append((gain / n, what + (f"; fix: {c['fix']}" if c["fix"] else "")))
+    if it["objective"] is not None and it["objective"] < 0.7 and sc["G"]:
+      losses.append((0.6 * (1 - it["objective"]) / n * 0.5,
+                     f"{it['deliverable']}: objective about {it['objective']:.2f}; improve the design"
+                     + (f" ({it['objective_basis']})" if it['objective_basis'] else "")))
+  losses.sort(key=lambda x: -x[0])
+  return {"score": round(sum(s["s"] for s in scores) / n, 3),
+          "losses": [{"gain": round(g, 3), "what": w} for g, w in losses[:15]],
+          "hard_open": sum(1 for it in items for c in it["constraints"] if c["hard"] and c["met"] != "yes"),
+          "unknown": sum(1 for it in items for c in it["constraints"] if c["met"] == "unknown")}
+
+
+def render_prescore(ps: dict[str, Any], target: float) -> str:
+  lines = [f"Estimated grade {ps['score']:.2f} (target {target:.2f}); {ps['hard_open']} hard constraint(s) not shown"
+           f" to be met, {ps['unknown']} constraint(s) without evidence. Points to recover, largest first:"]
+  lines += [f"- (+{x['gain']:.2f}) {x['what']}" for x in ps["losses"]]
+  return "\n".join(lines)

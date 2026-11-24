@@ -158,7 +158,7 @@ CHECK_SHARE = float(os.environ.get("CHECK_SHARE", "0.22"))  # time left when the
 MIN_STEP_SEC = 240  # a verify or fix step needs this long to be worth starting
 MIN_STEP_TOKENS = 40000  # ... and this many tokens
 # P1-P8 switches beyond the original five phases (all off unless named in PHASES):
-#   spec index validate pack route steps snapshot checks assure research
+#   spec index validate pack route steps snapshot checks assure research guard prescore
 ROUTE = os.environ.get("ROUTE", "auto")  # auto | light | standard | deep (with the 'route' phase)
 PACK_TOKENS = int(os.environ.get("PACK_TOKENS", "6000"))  # context pack size (with 'pack')
 CONTEXT_WEIGHTS = engine.parse_weights(os.environ.get("CONTEXT_WEIGHTS"))
@@ -171,6 +171,9 @@ SPEC_MIN_SEC = 180  # the specification call may use at least this long
 PLAN_MIN_SEC = 300  # ... and the planner (only matters on short clocks; on 6 h its share is far larger)
 # 'guard': shares of the worker's step (tokens or clock, whichever is further) at which missing deliverables are checked
 GUARD_AT = [float(x) for x in os.environ.get("GUARD_AT", "0.35,0.6,0.85").split(",") if x.strip()]
+# 'prescore': estimated grade below this triggers one improvement round; PRESCORE_RESCORE=0 skips the second estimate
+PRESCORE_TARGET = engine.env_float("PRESCORE_TARGET", 0.8)
+PRESCORE_RESCORE = os.environ.get("PRESCORE_RESCORE", "1") != "0"
 EXTRA_ROOTS = ("/filesystem",)  # input trees outside the working directory that some tasks use
 IMAGE_MAX_SIDE = 1568  # pixels; larger drawings are downscaled before they are sent
 IMAGE_MAX_BYTES = 4_000_000
@@ -1913,6 +1916,11 @@ async def solve(session: taskbridge.Session) -> str:
       summary = await worker.run() or summary
     await metric(session, phase="audit", gaps=gaps.count("\n") + 1 if gaps else 0)
 
+  # ---- pre-score: estimate the grade with the competition's formula; one improvement round below the target
+  if "prescore" in PHASES and time_for(finish_margin, token_margin):
+    summary = await prescore(ws, worker, summary, finish_margin, token_margin,
+                             lambda: time_for(finish_margin, token_margin))
+
   # ---- final engineering assurance (gate 3), with one corrective round on a critical failure
   if do_assure and time_for(finish_margin, token_margin):
     check = await ws.check()
@@ -1948,6 +1956,56 @@ async def solve(session: taskbridge.Session) -> str:
   await metric(session, phase="end", tokens=ws.spent, seconds=round(time.monotonic() - t_start), rounds=rounds,
                phases=sorted(PHASES))
   return summary or session.final_message
+
+
+async def estimate(ws: Workspace, until: float, tokens_until: int, label: str) -> dict[str, Any]:
+  """One read-only estimate of the grade (engine.parse_prescore); logged as metric prescore_<label>."""
+  agent = Agent(ws, engine.PRESCORE_SYSTEM.format(workdir=ws.session.workdir), f"## Task\n{ws.session.instruction}",
+                role_tools(ws, write=False), until, name="prescore", tokens_until=tokens_until, max_calls=30,
+                wrap_up="Stop checking and reply now with the JSON estimate for what you have checked so far;"
+                " anything you did not check is 'unknown'.")
+  result = engine.parse_prescore(await agent.run())
+  await ws.session.log(engine.render_prescore(result, PRESCORE_TARGET)[:3000])
+  await metric(ws.session, phase=f"prescore_{label}", score=result["score"], parsed=result["parsed"],
+               items=len(result["items"]), hard_open=result["hard_open"], unknown=result["unknown"],
+               calls=agent.calls, tokens=agent.used)
+  return result
+
+
+async def prescore(ws: Workspace, worker: "Agent", summary: str, finish_margin: float, token_margin: int,
+                   room) -> str:
+  """Estimate, improve once if below PRESCORE_TARGET, re-estimate; keep the better state (snapshot when enabled)."""
+  left = ws.session.time_left()
+  # the estimate may use half of what is left beyond the finish margin, so a fix round still fits
+  until = finish_margin if left is None else max(finish_margin, finish_margin + (left - finish_margin) / 2)
+  tokens = ws.tokens_left()
+  tokens_until = token_margin if tokens is None else max(token_margin, token_margin + (tokens - token_margin) // 2)
+  first = await estimate(ws, until, tokens_until, "1")
+  if not first["parsed"] or first["score"] >= PRESCORE_TARGET or not first["losses"] or not room():
+    return summary
+  saved = "snapshot" in PHASES
+  if saved:
+    await ws.snapshot("save", "prescore")
+  summary_before = summary
+  worker.until, worker.tokens_until = finish_margin, token_margin
+  worker.messages.append({"role": "user", "content": (
+      "A pre-delivery estimate of the grade, made with the competition's scoring formula (per item 0.4 x share of"
+      " constraints met + 0.6 x all-hard-constraints-met x objective quality), found:\n"
+      + engine.render_prescore(first, PRESCORE_TARGET)
+      + "\n\nWork down this list: hard constraints first (one open hard constraint caps an item at 0.4), then"
+      " missing evidence (make the value explicit in the file), then the rest. Re-open each changed file to confirm,"
+      " then reply with your updated summary.")})
+  summary = await worker.run() or summary
+  if not PRESCORE_RESCORE or not room():
+    await metric(ws.session, phase="prescore_fix", before=first["score"], after=None, rolled_back=False)
+    return summary
+  second = await estimate(ws, finish_margin, token_margin, "2")
+  rolled = saved and second["parsed"] and second["score"] < first["score"] - 0.05
+  if rolled:
+    await ws.snapshot("restore", "prescore")
+    summary = summary_before
+  await metric(ws.session, phase="prescore_fix", before=first["score"], after=second["score"], rolled_back=rolled)
+  return summary
 
 
 async def assure(ws: Workspace, system: str, review: str, tools: list[dict[str, Any]], until: float,

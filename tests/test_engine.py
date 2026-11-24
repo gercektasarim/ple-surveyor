@@ -1,4 +1,5 @@
 """Unit tests for harness/engine.py (pure logic). Run: tests/run.sh"""
+import json
 import os
 import sys
 
@@ -153,3 +154,32 @@ def test_json_block_variants():
   assert engine.parse_json_block('text {"a": 1} more') == {"a": 1}
   assert engine.parse_json_block("```\n[1,2]\n```") == [1, 2]
   assert engine.parse_json_block("none") is None
+
+
+@pytest.mark.feature("prescore")
+def test_prescore_formula_and_pessimism():
+  text = json.dumps({"items": [
+      {"deliverable": "a.xlsx", "objective": {"estimate": 0.5},
+       "constraints": [{"text": "Vd <= Vr", "hard": True, "met": "yes", "evidence": "a.xlsx C4"},
+                       {"text": "units kN", "hard": False, "met": "yes"}]},  # no evidence -> unknown
+      {"deliverable": "b.pdf", "exists": False}]})
+  ps = engine.parse_prescore(text)
+  assert ps["parsed"] and ps["unknown"] == 1 and ps["hard_open"] == 0
+  assert ps["score"] == 0.25  # a: 0.4*0.5 + 0.6*1*0.5 = 0.5; b: 0
+  assert ps["losses"][0]["what"].startswith("b.pdf")
+
+
+@pytest.mark.feature("prescore")
+def test_prescore_open_hard_constraint_caps_item():
+  it = {"deliverable": "x", "exists": True, "objective": 1.0, "objective_basis": "",
+        "constraints": [{"text": "h", "hard": True, "met": "no", "evidence": "", "fix": ""},
+                        {"text": "s", "hard": False, "met": "yes", "evidence": "e", "fix": ""}]}
+  assert engine.item_score(it)["s"] == pytest.approx(0.2)
+  v = engine.prescore_value([it])
+  assert v["losses"][0]["gain"] == pytest.approx(0.8) and "HARD" in v["losses"][0]["what"]
+
+
+@pytest.mark.feature("prescore")
+def test_prescore_unparsable_reply():
+  ps = engine.parse_prescore("I think it is fine.")
+  assert not ps["parsed"] and ps["score"] == 0.0 and ps["losses"] == []

@@ -133,10 +133,27 @@ def assess(f, h, x, crit=False):
                      "human_factors": {"status": h, "evidence": ev}, "fitness": {"status": x, "evidence": ev}})
 
 
+def prescore_json():
+  """The estimator's view, from the files on disk: F3 TBD fails the hard 'every row has a pressure'."""
+  def read(name):
+    p = os.path.join(OUT, name)
+    return open(p).read() if os.path.exists(p) else None
+  csv, memo = read("results.csv"), read("memo.md")
+  return {"items": [
+      {"deliverable": "output/results.csv", "exists": csv is not None, "objective": {"estimate": None},
+       "constraints": [{"text": "every row has a pressure", "hard": True,
+                        "met": "no" if (csv is None or "TBD" in csv) else "yes", "evidence": "results.csv row F3",
+                        "fix": "compute F3 pressure"}]},
+      {"deliverable": "output/memo.md", "exists": memo is not None, "objective": {"estimate": None},
+       "constraints": [{"text": "decision stated first", "hard": False, "met": "yes" if memo else "no",
+                        "evidence": "memo.md line 1"}]}]}
+
+
 def role_of(system: str) -> str:
   for key, role in (("machine-readable specification", "spec"), ("You plan an engineering task", "planner"),
                     ("Before any work starts", "design"), ("The work is finished", "final"),
-                    ("research assistant", "researcher"), ("You review an engineer", "verifier")):
+                    ("research assistant", "researcher"), ("You review an engineer", "verifier"),
+                    ("estimate, before delivery", "prescore")):
     if key in system:
       return role
   return "worker"
@@ -181,6 +198,8 @@ class Script:
                   '{"id":"A1","status":"PASS","evidence":""}],"overall":"FAIL"}'), None
         return '{"criteria":[{"id":"A2","status":"PASS","evidence":"results.csv F3 = 2400 psf"}],"overall":"PASS"}', None
       return ("1. results.csv F3 pressure is TBD: compute it." if k == 1 else "PASS"), None
+    if role == "prescore":
+      return "json:\n" + json.dumps(prescore_json()), None
     if role == "final":
       return (assess("FAIL", "PASS", "PASS", crit=True) if k == 1 else assess("PASS", "PASS", "PASS")), None
     return self.worker(k, names, last)
@@ -203,6 +222,11 @@ class Script:
         self.n["bad_round"] += 1
         return "", ("bash", {"command": "rm -f output/memo.md && printf 'x' > output/results.csv"})
       self.n["fixed"] += 1
+      return "", ("bash", {"command": f"printf '{GOOD_CSV}' > output/results.csv"})
+    if "pre-delivery estimate" in last:
+      self.n["ps_fix"] += 1
+      if WORKER == "psbad":  # a harmful improvement round: the memo is deleted
+        return "", ("bash", {"command": "rm -f output/memo.md"})
       return "", ("bash", {"command": f"printf '{GOOD_CSV}' > output/results.csv"})
     if "restored the deliverables" in last:
       return "Understood; the files are as before the round.", None

@@ -321,3 +321,54 @@ def test_guard_on_final_answer_admits_missing_files():
   r = sim("work,guard", (("TOKEN_BUDGET", "400000"), ("GUARD_AT", "0.99")), worker="explorer")
   assert r["files"]["results.csv"] is None
   assert "Not delivered:" in r["final_message"] and phases_of(r)["guard_end"]["missing"] == 2
+
+
+# ---------------------------------------------------------------- prescore
+
+@pytest.mark.feature("prescore")
+def test_prescore_on_estimates_fixes_and_rescores():
+  r = sim("work,prescore")
+  m = phases_of(r)
+  assert m["prescore_1"]["score"] == 0.5 and m["prescore_1"]["hard_open"] == 1
+  assert m["prescore_2"]["score"] == 1.0
+  assert m["prescore_fix"]["before"] == 0.5 and m["prescore_fix"]["after"] == 1.0 and not m["prescore_fix"]["rolled_back"]
+  assert "TBD" not in r["files"]["results.csv"]
+  prompt = r["seen"]["prescore"]
+  assert "0.4 * p + 0.6 * G * O'" in prompt["system"] and "write_file" not in prompt["tools"]
+
+
+@pytest.mark.feature("prescore")
+def test_prescore_off_leaves_tbd_and_no_estimator():
+  r = sim("work")
+  assert "prescore" not in r["roles"] and not any(k.startswith("prescore") for k in phases_of(r))
+  assert "TBD" in r["files"]["results.csv"]
+
+
+@pytest.mark.feature("prescore")
+def test_prescore_above_target_skips_fix():
+  r = sim("work,prescore", (("PRESCORE_TARGET", "0.4"),))
+  m = phases_of(r)
+  assert "prescore_1" in m and "prescore_fix" not in m and "prescore_2" not in m
+  assert r["roles"].get("ps_fix", 0) == 0
+
+
+@pytest.mark.feature("prescore")
+def test_prescore_without_rescore_runs_one_estimate():
+  r = sim("work,prescore", (("PRESCORE_RESCORE", "0"),))
+  m = phases_of(r)
+  assert "prescore_2" not in m and m["prescore_fix"]["after"] is None
+  assert "TBD" not in r["files"]["results.csv"]
+
+
+@pytest.mark.feature("prescore")
+def test_prescore_with_snapshot_rolls_back_a_harmful_round():
+  r = sim("work,prescore,snapshot", worker="psbad")
+  m = phases_of(r)
+  assert m["prescore_fix"]["rolled_back"] and m["prescore_2"]["score"] < m["prescore_1"]["score"]
+  assert r["files"]["memo.md"]  # restored
+
+
+@pytest.mark.feature("prescore")
+def test_prescore_without_snapshot_keeps_the_harmful_round():
+  r = sim("work,prescore", worker="psbad")
+  assert not phases_of(r)["prescore_fix"]["rolled_back"] and r["files"]["memo.md"] is None

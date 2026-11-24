@@ -17,5 +17,6 @@
   "audit": true,
   "assure": true,
   "research": true,
-  "guard": true
+  "guard": true,
+  "prescore": true
 }
