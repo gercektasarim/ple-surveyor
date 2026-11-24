@@ -1,14 +1,14 @@
 # Changelog
 
+Every change that alters behaviour is measured before it becomes a default (analysis/gate.py). Defaults in
+`submission.yaml` change only with an ACCEPT decision recorded in analysis/benchmark_history.md.
+
 ## prescore (24 Nov 2026)
 - New switch `prescore`: estimates the grade before delivery with the competition's scoring formula, from evidence in
   the files only (no grader access); below `PRESCORE_TARGET` one improvement round driven by the ranked point losses,
   then a second estimate; rollback with `snapshot` when the round lowered it. Metrics `prescore_1/2`, `prescore_fix`.
 - engine: `PRESCORE_SYSTEM`, `parse_prescore`, `item_score`, `prescore_value`, `render_prescore`.
 - Tests: 3 unit + 6 ON/OFF simulation tests (feature group `prescore`); 70 in total.
-
-Every change that alters behaviour is measured before it becomes a default (analysis/gate.py). Defaults in
-`submission.yaml` change only with an ACCEPT decision recorded in analysis/benchmark_history.md.
 
 ## Unreleased: deliverable guard
 - `guard` switch (`GUARD_AT`): deliverable checkpoints in the worker step. P0 showed 10 of 22 valid task runs ending
