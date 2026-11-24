@@ -168,6 +168,8 @@ RESEARCH_TOKENS = int(os.environ.get("RESEARCH_TOKENS", "150000"))  # per ask_re
 RESEARCH_CALLS = int(os.environ.get("RESEARCH_CALLS", "12"))
 INDEX_SECONDS = int(os.environ.get("INDEX_SECONDS", "240"))
 SPEC_MIN_SEC = 180  # the specification call may use at least this long
+# 'guard': shares of the worker's step (tokens or clock, whichever is further) at which missing deliverables are checked
+GUARD_AT = [float(x) for x in os.environ.get("GUARD_AT", "0.35,0.6,0.85").split(",") if x.strip()]
 EXTRA_ROOTS = ("/filesystem",)  # input trees outside the working directory that some tasks use
 IMAGE_MAX_SIDE = 1568  # pixels; larger drawings are downscaled before they are sent
 IMAGE_MAX_BYTES = 4_000_000
@@ -906,6 +908,28 @@ class Workspace:
     return {"errors": errors, "warnings": warnings, "text": clip("\n".join(lines), 12000),
             "n_errors": len(errors), "n_warnings": len(warnings), "missing": missing}
 
+  async def missing_targets(self) -> list[str]:
+    """Deliverable paths that do not exist yet, are empty files, or are empty directories."""
+    if not self.targets() and self.tools_path and not getattr(self, "_paths_probed", False):
+      self._paths_probed = True
+      base = posixpath.dirname(self.tools_path)
+      await self.session.write_file(f"{base}/instruction.md", self.session.instruction)
+      report = await self.run_tools("deliverables", f"{base}/instruction.md", timeout=60)
+      self.deliverable_paths = [
+          line.split(None, 1)[1].split("  (")[0]
+          for line in report.splitlines()
+          if line.startswith(("MISSING ", "FILE ", "DIR "))
+      ]
+    paths = self.targets()
+    if not paths:
+      return []
+    script = "; ".join(
+        f'p={shlex.quote(p)}; if [ -d "$p" ]; then [ -n "$(ls -A "$p" 2>/dev/null)" ] || echo "$p"; '
+        f'elif [ ! -s "$p" ]; then echo "$p"; fi'
+        for p in paths)
+    out = await self.session.exec(script, timeout_sec=60)
+    return [line.strip() for line in out["output"].splitlines() if line.strip()]
+
   async def snapshot(self, action: str, name: str) -> str:
     return await self.run_tools("snapshot", action, name, *(self.targets() if action == "save" else []), timeout=300)
 
@@ -973,6 +997,8 @@ class Agent:
     self.pending_images: list[dict[str, Any]] = []
     self.calls = 0
     self.used = 0  # tokens this agent billed
+    self.guard_marks: list[float] = []  # set for the worker when 'guard' is on
+    self.left0: float | None = None  # clock at the start of this agent's first run
     self.max_calls = max_calls  # 0 = no limit
     self.cap_tokens = cap_tokens  # 0 = no own cap (the task budget still applies)
     role = re.sub(r"\d+$", "", name)
@@ -992,6 +1018,8 @@ class Agent:
   async def run(self) -> str:
     """Runs the tool loop until the model answers without a tool call, or the step's time is up."""
     nudges, head = 0, ""
+    if self.left0 is None:
+      self.left0 = self.session.time_left()
     while True:
       left = self.session.time_left()
       if left is not None and left < self.until:
@@ -1046,6 +1074,8 @@ class Agent:
         self.messages[-1]["content"] += (
             f"\n[token budget: about {calls_left} more tool calls in this step; finish the deliverables first]"
         )
+      if self.guard_marks:
+        await self.guard_check()
       if self.pending_images:
         self.messages.extend(self.pending_images)
         self.pending_images = []
@@ -1069,6 +1099,44 @@ class Agent:
     if room is None:
       return None
     return max(0, room // max(1, (self.prompt_tokens or self.estimate_prompt_tokens()) + 1500))
+
+  def progress(self) -> float | None:
+    """How much of this step's tokens or clock is used (0..1), whichever is further."""
+    parts = []
+    room = self.step_tokens()
+    if room is not None:
+      parts.append(self.used / max(1, self.used + max(0, room)))
+    if self.cap_tokens:
+      parts.append(self.used / self.cap_tokens)
+    left = self.session.time_left()
+    if left is not None and self.left0 is not None and self.left0 - self.until > 0:
+      parts.append((self.left0 - left) / (self.left0 - self.until))
+    return max(parts) if parts else None
+
+  async def guard_check(self) -> None:
+    """'guard': at fixed shares of the step, the required deliverables must exist, or the worker is told to write them."""
+    frac = self.progress()
+    if frac is None or frac < self.guard_marks[0]:
+      return
+    first = len(self.guard_marks) == len(GUARD_AT)
+    while self.guard_marks and frac >= self.guard_marks[0]:
+      self.guard_marks.pop(0)
+    missing = await self.ws.missing_targets()
+    await metric(self.session, phase="guard", at=round(frac, 2), missing=len(missing), calls=self.calls)
+    if not missing:
+      self.guard_marks = []  # everything exists: no more checkpoints
+      return
+    listed = ", ".join(missing[:8])
+    if first:
+      note = (f"\n\n[Checkpoint: about {frac:.0%} of this step's budget is used and these required deliverables do not"
+              f" exist yet: {listed}. Stop exploring. In your next tool calls write a complete first version of each at"
+              " its exact path, built by one script from what you already know; where a value is still unknown, use your"
+              " best engineering estimate and record it as an assumption (never a placeholder in a numeric cell). Then"
+              " refine it.]")
+    else:
+      note = (f"\n\n[Checkpoint: {frac:.0%} of this step's budget is used and these deliverables are still missing:"
+              f" {listed}. Write them now, before anything else: an imperfect file is graded, a missing file scores zero.]")
+    self.messages[-1]["content"] += note
 
   async def finish(self, why: str) -> str:
     self.messages.append({
@@ -1100,7 +1168,7 @@ class Agent:
           continue
         if not (exc.status_code in (408, 409, 429) or exc.status_code >= 500):
           raise
-        if exc.status_code == 429 and not patient:
+        if exc.status_code in (429, 503) and not patient:  # rate, concurrency or capacity: the endpoint asks to wait
           waits, patient = iter(RATE_LIMIT_WAITS), True
         failure = exc
       except StreamBadRequest as exc:
@@ -1734,6 +1802,8 @@ async def solve(session: taskbridge.Session) -> str:
       name="worker",
       tokens_until=tokens_at(CHECK_SHARE) if checks else token_margin,
   )
+  if "guard" in PHASES:
+    worker.guard_marks = sorted(GUARD_AT)
   summary = await worker.run()
   await session.log(f"worker done ({worker.calls} calls)")
   await metric(session, phase="work", calls=worker.calls, tokens=worker.used)
