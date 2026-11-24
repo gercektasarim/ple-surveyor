@@ -317,6 +317,34 @@ def test_guard_off_explorer_delivers_nothing():
 
 
 @pytest.mark.feature("guard")
+def test_guard_on_refuses_final_answer_without_files():
+  r = sim("work,guard", worker="quitter")
+  assert phases_of(r)["guard_stop"]["missing"] == 2
+  assert r["files"]["results.csv"] and r["files"]["memo.md"] and phases_of(r)["guard_end"]["missing"] == 0
+
+
+@pytest.mark.feature("guard")
+def test_guard_off_final_answer_without_files_is_accepted():
+  r = sim("work", worker="quitter")
+  assert r["files"]["results.csv"] is None and "guard_stop" not in phases_of(r)
+
+
+@pytest.mark.feature("guard")
+def test_guard_on_unchanged_starter_file_counts_as_missing():
+  r = sim("work,guard", worker="stub")
+  assert phases_of(r)["guard_stop"]["missing"] == 2 and "F1,120" in r["files"]["results.csv"]
+  r = sim("work,guard", (("GUARD_STOP", "0"),), worker="stub")
+  assert "guard_stop" not in phases_of(r) and "Not delivered:" in r["final_message"]
+  assert phases_of(r)["guard_end"]["missing"] == 2
+
+
+@pytest.mark.feature("guard")
+def test_guard_off_unchanged_starter_file_passes_silently():
+  r = sim("work", worker="stub")
+  assert r["files"]["results.csv"] == "item,load_kN,pressure_psf,ok\n" and "Not delivered:" not in r["final_message"]
+
+
+@pytest.mark.feature("guard")
 def test_guard_on_final_answer_admits_missing_files():
   r = sim("work,guard", (("TOKEN_BUDGET", "400000"), ("GUARD_AT", "0.99")), worker="explorer")
   assert r["files"]["results.csv"] is None

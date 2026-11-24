@@ -391,6 +391,16 @@ def shutil_which(name: str) -> str | None:
 def deliverables(text_path: str) -> str:
   text = open(text_path, errors="replace").read()
   paths = sorted(set(re.findall(r"(?<![\w.])(/(?:app|filesystem|workspace|home|tmp)[\w./\-]*?(?:output|submission|deliverables?)[\w./\-]*)", text)))
+  # relative paths (output/x.py), resolved against the working directory, unless the text calls them optional or an
+  # absolute path already names the same file
+  names = {p.rstrip(".,;:)").split("/")[-1] for p in paths}
+  for m in re.finditer(r"(?<![\w./\-])((?:output|submission|deliverables?)/[\w./\-]*\w\.\w+)", text):
+    before = text[max(0, m.start() - 120):m.start()].lower()
+    rel = m.group(1).rstrip(".,;:)")
+    if "optional" in before or "may write" in before or rel.split("/")[-1] in names:
+      continue
+    paths.append(os.path.abspath(rel))
+  paths = sorted(set(paths))
   rows = []
   for p in paths:
     p = p.rstrip(".,;:)")

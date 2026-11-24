@@ -40,7 +40,7 @@ identity. Pure decision logic lives in `engine.py` (unit-tested without a model)
 | `checks` | verification engine | `ple_tools.py check`: every deliverable (and zip member) opens; placeholders; Excel error cells, text in numeric columns, formulas without cached values; IFC products without geometry; Python syntax; byte-identical template copies. The verifier then judges each criterion PASS/PARTIAL/FAIL/INCONCLUSIVE with evidence; a PASS without evidence becomes INCONCLUSIVE. | 0 (+ verifier) |
 | `snapshot` | controlled executor | Deliverables are copied aside before each fix round and restored if the round raised the check errors or removed a deliverable. | 0 |
 | `assure` | engineering assurance | Three independent questions (feasibility, human factors, fitness for purpose) at the design gate (plan revised once on a critical failure) and the final gate (one corrective round when REJECTED). The decision is computed, never averaged: a critical FAIL rejects, missing evidence is never approval. | 1-2 + a few |
-| `guard` | controlled executor | At 35/60/85% of the worker's step (tokens or clock), checks deterministically that the deliverable paths named in the task exist and are not empty; if not, tells the worker to stop exploring and write them. Aimed at the dominant P0 failure: budget spent reading, nothing delivered. | 0 |
+| `guard` | controlled executor | At 35/60/85% of the worker's step (tokens or clock), checks deterministically that the deliverable paths named in the task exist, are not empty and differ from the file present at the start (a starter stub left in place counts as missing); if not, tells the worker to stop exploring and write them. A final answer given while a deliverable is missing is sent back `GUARD_STOP` times (content pasted into a reply is not a file). Deliverable paths come from the task text, absolute or relative to the working directory (paths the text calls optional are skipped). Aimed at the dominant P0 failure: nothing delivered. | 0 |
 | `prescore` | pre-delivery estimate | After the audit, a read-only estimator opens the deliverables and scores them with the competition's own formula (per item `0.4 p + 0.6 G O'`; mean over items). It never sees a grader; a constraint counts as met only with evidence from the files. Below `PRESCORE_TARGET` the worker gets one round with the points to recover, largest first (open hard constraints first, since one caps an item at 0.4); a second estimate follows, and with `snapshot` a round that lowered the estimate is rolled back. `analysis/ledger.py calibration` compares estimates with real grades. | 1-2 estimates + 1 fix round |
 | `research` | multi-agent | The worker can call `ask_researcher`: a read-only assistant answers one question from the files in its own context, capped by `RESEARCH_TOKENS` and `RESEARCH_CALLS`, so the worker's context stays small. | a few per question |
 
@@ -81,6 +81,7 @@ ImportError. Commands: `tree`, `inspect`, `xlsx [--formulas]`, `docx`, `pdf [--p
 | `RESEARCH_TOKENS`, `RESEARCH_CALLS` | `150000`, `12` | With `research`: caps per question |
 | `INDEX_SECONDS` | `240` | With `index`: time limit for building the index |
 | `GUARD_AT` | `0.35,0.6,0.85` | With `guard`: shares of the worker step at which deliverables are checked |
+| `GUARD_STOP` | `1` | With `guard`: times a final answer is sent back while a deliverable is missing |
 | `PRESCORE_TARGET` | `0.8` | With `prescore`: an estimated grade below this triggers the improvement round |
 | `PRESCORE_RESCORE` | `1` | With `prescore`: `0` skips the second estimate (and so the rollback) |
 | `TOKEN_BUDGET` | `0` (no cap) | Prompt + completion tokens one task may spend; split across phases like the clock, and it lowers the compaction threshold to budget/30 |
@@ -99,7 +100,7 @@ The entry contains no API keys; the model URL and key arrive in `MODEL_BASE_URL`
 
 ## Tests
 
-`tests/run.sh` runs 70 tests without Docker or a model: unit tests of `engine.py`, container-helper tests of
+`tests/run.sh` runs 75 tests without Docker or a model: unit tests of `engine.py`, container-helper tests of
 `ple_tools.py`, and ON/OFF tests of every switch on a simulated task (`tests/simkit.py`: a fake session runs commands
 in a local folder, a scripted fake model answers each role, including bad answers such as placeholders, a harmful fix
 round and a PASS without evidence). Each test belongs to a feature group; groups are switched in

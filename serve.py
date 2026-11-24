@@ -171,6 +171,8 @@ SPEC_MIN_SEC = 180  # the specification call may use at least this long
 PLAN_MIN_SEC = 300  # ... and the planner (only matters on short clocks; on 6 h its share is far larger)
 # 'guard': shares of the worker's step (tokens or clock, whichever is further) at which missing deliverables are checked
 GUARD_AT = [float(x) for x in os.environ.get("GUARD_AT", "0.35,0.6,0.85").split(",") if x.strip()]
+# guard: how often a worker that answers while deliverables are missing is sent back to write them
+GUARD_STOP = int(os.environ.get("GUARD_STOP", "1"))
 # 'prescore': estimated grade below this triggers one improvement round; PRESCORE_RESCORE=0 skips the second estimate
 PRESCORE_TARGET = engine.env_float("PRESCORE_TARGET", 0.8)
 PRESCORE_RESCORE = os.environ.get("PRESCORE_RESCORE", "1") != "0"
@@ -706,6 +708,7 @@ class Workspace:
     self.mcp_note = ""
     self.tools_path: str | None = None
     self.deliverable_paths: list[str] = []
+    self.start_prints: dict[str, str] = {}  # guard: deliverable files present before the worker started
     self.vision = VISION != "off"
     # endpoint quirks learned from 400 responses, shared by every role so each is paid for once
     self.quirks: dict[str, Any] = {}
@@ -936,7 +939,30 @@ class Workspace:
         f'elif [ ! -s "$p" ]; then echo "$p"; fi'
         for p in paths)
     out = await self.session.exec(script, timeout_sec=60)
-    return [line.strip() for line in out["output"].splitlines() if line.strip()]
+    missing = [line.strip() for line in out["output"].splitlines() if line.strip()]
+    if self.start_prints:  # a starter stub or template left in place is not a deliverable
+      now = await self.prints([p for p in paths if p in self.start_prints and p not in missing])
+      missing += [p for p, v in now.items() if v == self.start_prints[p]]
+    return missing
+
+  async def prints(self, paths: list[str]) -> dict[str, str]:
+    """cksum (checksum and size) of each non-empty regular file among paths."""
+    if not paths:
+      return {}
+    script = "; ".join(f'p={shlex.quote(p)}; [ -f "$p" ] && [ -s "$p" ] && echo "$(cksum < "$p") $p"'
+                       for p in paths) + "; true"
+    out = await self.session.exec(script, timeout_sec=60)
+    found = {}
+    for line in out["output"].splitlines():
+      parts = line.split(None, 2)
+      if len(parts) == 3 and parts[2] in paths:
+        found[parts[2]] = f"{parts[0]} {parts[1]}"
+    return found
+
+  async def fingerprint_targets(self) -> None:
+    """guard: remember the deliverable files that exist before the worker starts (a starter stub, a template in place),
+    so that a file still identical to its starting state counts as not delivered."""
+    self.start_prints = await self.prints(await self.ensure_targets())
 
   async def snapshot(self, action: str, name: str) -> str:
     paths = await self.ensure_targets() if action == "save" else []
@@ -1007,6 +1033,7 @@ class Agent:
     self.calls = 0
     self.used = 0  # tokens this agent billed
     self.guard_marks: list[float] = []  # set for the worker when 'guard' is on
+    self.guard_stop = 0  # guard: times a premature final answer is sent back while deliverables are missing
     self.left0: float | None = None  # clock at the start of this agent's first run
     self.max_calls = max_calls  # 0 = no limit
     self.cap_tokens = cap_tokens  # 0 = no own cap (the task budget still applies)
@@ -1062,6 +1089,9 @@ class Agent:
           })
           continue
         if visible(reply.text) or nudges >= 2:
+          if await self.stop_refused():
+            nudges = 0
+            continue
           return text
         nudges += 1
         self.messages.append({
@@ -1125,6 +1155,28 @@ class Agent:
       parts.append((self.left0 - left) / (self.left0 - self.until))
     return max(parts) if parts else None
 
+  async def stop_refused(self) -> bool:
+    """guard: a final answer while a deliverable is missing, empty or unchanged from its starting file is sent back once
+    (code or tables pasted into a reply are not files, and only files are graded)."""
+    if self.guard_stop <= 0 or self.out_of_tokens():
+      return False
+    missing = await self.ws.missing_targets()
+    if not missing:
+      return False
+    self.guard_stop -= 1
+    await metric(self.session, phase="guard_stop", missing=len(missing), calls=self.calls)
+    self.messages.append({
+        "role": "user",
+        "content": (
+            "Delivery check: these required deliverables are not on disk yet (missing, empty, or still identical to"
+            f" the file that was there at the start): {', '.join(missing[:8])}. Content in a reply is not delivered;"
+            " only files at these exact paths are graded. Write each one now with write_file or a script (run the"
+            " script, and if the deliverable is itself a script, write it to that path), check that the file exists,"
+            " then give your summary."
+        ),
+    })
+    return True
+
   async def guard_check(self) -> None:
     """'guard': at fixed shares of the step, the required deliverables must exist, or the worker is told to write them."""
     frac = self.progress()
@@ -1141,7 +1193,7 @@ class Agent:
     listed = ", ".join(missing[:8])
     if first:
       note = (f"\n\n[Checkpoint: about {frac:.0%} of this step's budget is used and these required deliverables do not"
-              f" exist yet: {listed}. Stop exploring. In your next tool calls write a complete first version of each at"
+              f" exist yet (or are unchanged from the starting file): {listed}. Stop exploring. In your next tool calls write a complete first version of each at"
               " its exact path, built by one script from what you already know; where a value is still unknown, use your"
               " best engineering estimate and record it as an assumption (never a placeholder in a numeric cell). Then"
               " refine it.]")
@@ -1819,6 +1871,8 @@ async def solve(session: taskbridge.Session) -> str:
   )
   if "guard" in PHASES:
     worker.guard_marks = sorted(GUARD_AT)
+    worker.guard_stop = GUARD_STOP
+    await ws.fingerprint_targets()
   summary = await worker.run()
   await session.log(f"worker done ({worker.calls} calls)")
   await metric(session, phase="work", calls=worker.calls, tokens=worker.used)

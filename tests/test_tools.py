@@ -132,3 +132,15 @@ def test_snapshot_restores_files_and_removes_new_ones(ws):
   (o / "new.txt").write_text("junk")
   assert "restored" in tool("snapshot", "restore", "r1", home=ws["home"])
   assert (o / "a.csv").read_text() == "keep" and not (o / "new.txt").exists()
+
+
+@pytest.mark.feature("guard")
+def test_deliverables_resolves_relative_paths_and_skips_optional(ws):
+  text = ws["tmp"] / "instruction.md"
+  text.write_text("## Expected output\nOne script at `output/solution.py` that writes `output/model.ifc`.\n"
+                  "6. **Log (optional side file)** - You may write `output/notes.json` next to the model.\n"
+                  "Also write /app/x/output/report.md and see output/report.md.\n")
+  out = subprocess.run([sys.executable, "-I", ws["home"], "deliverables", str(text)], capture_output=True, text=True,
+                       cwd=ws["work"], timeout=60).stdout
+  assert f"MISSING {ws['work']}/output/solution.py" in out and f"{ws['work']}/output/model.ifc" in out
+  assert "notes.json" not in out and out.count("report.md") == 1

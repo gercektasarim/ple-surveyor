@@ -84,6 +84,10 @@ def make_workspace() -> str:
       "inputs/archive/Geotech_Report_SUPERSEDED.txt": "SUPERSEDED\nAllowable bearing pressure 2000 psf.\n",
       "inputs/loads.csv": "item,load_kN\nF1,120\nF2,135\nF3,150\n",
   }
+  if WORKER == "stub":  # starter files the task ships in place of the deliverables
+    files["output/results.csv"] = "item,load_kN,pressure_psf,ok\n"
+    files["output/memo.md"] = "Stub: replace this file with the memo.\n"
+    os.makedirs(OUT, exist_ok=True)
   for rel, text in files.items():
     with open(os.path.join(WORK, rel), "w") as fh:
       fh.write(text)
@@ -209,6 +213,14 @@ class Script:
     return None
 
   def worker(self, k, names, last):
+    if WORKER in ("quitter", "stub"):  # answers with content pasted into the reply instead of writing files
+      if "Delivery check" in last and not self.n["wrote"]:
+        self.n["wrote"] += 1
+        return "", ("bash", {"command": f"mkdir -p output && printf '{GOOD_CSV}' > output/results.csv && printf"
+                                        f" '{MEMO}\\n' > output/memo.md"})
+      if self.n["wrote"]:
+        return "Summary: wrote output/results.csv and output/memo.md.", None
+      return "All deliverables are complete:\n```csv\nitem,load_kN,pressure_psf,ok\nF1,120,1920,yes\n```", None
     if WORKER == "explorer":
       if "Checkpoint" in last and not self.n["wrote"]:
         self.n["wrote"] += 1
