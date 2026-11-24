@@ -345,6 +345,19 @@ def test_guard_off_unchanged_starter_file_passes_silently():
 
 
 @pytest.mark.feature("guard")
+def test_guard_on_misplaced_files_are_pointed_out_and_placed():
+  r = sim("work,guard", worker="misplacer")
+  assert r["roles"]["misplaced_hint"] >= 1 and phases_of(r)["guard_moved"]["moved"] == 2
+  assert "F1,120" in r["files"]["results.csv"] and r["files"]["memo.md"] and phases_of(r)["guard_end"]["missing"] == 0
+
+
+@pytest.mark.feature("guard")
+def test_guard_off_misplaced_files_stay_misplaced():
+  r = sim("work", worker="misplacer")
+  assert r["files"]["results.csv"] is None and "guard_moved" not in phases_of(r)
+
+
+@pytest.mark.feature("guard")
 def test_guard_on_final_answer_admits_missing_files():
   r = sim("work,guard", (("TOKEN_BUDGET", "400000"), ("GUARD_AT", "0.99")), worker="explorer")
   assert r["files"]["results.csv"] is None

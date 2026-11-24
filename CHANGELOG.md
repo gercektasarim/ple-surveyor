@@ -6,13 +6,19 @@ Every change that alters behaviour is measured before it becomes a default (anal
 ## guard: stubs, premature answers, relative paths (25 Nov 2026)
 From the K0 logs on gemma-4-31b (ablation g1): data-hall-mep-routing ended at 6% of its budget with the model's
 script pasted into its final answer and the shipped stub `output/solution.py` untouched (grader: stub never
-replaced); mv-conveyance-study ended at 76% claiming a `submission.zip` that was not on disk.
+replaced); mv-conveyance-study ended at 76% claiming a `submission.zip` that was not on disk. In K0g (guard on) the
+cause showed: bash starts in `/filesystem`, the task folder is one level down, and the model's relative `output/`
+went to `/filesystem/output/` (mv-conveyance `submission.zip`, lv-cable `wire_schedule.csv`); guard reported the
+target missing three times and the model never found out why.
 - `guard` fingerprints the deliverable files present before the worker starts (cksum); a file still identical to its
   start counts as missing, for the checkpoints and for the final "Not delivered" note.
 - `guard` sends a final answer back once (`GUARD_STOP`, default 1) while a deliverable is missing; metric `guard_stop`.
 - `ple_tools.py deliverables` also reads relative paths (`output/x.py`) and resolves them against the working
   directory, skipping paths the text calls optional; before, three dev tasks had no detectable deliverable path.
-- Tests: 4 ON/OFF simulation tests (`quitter`, `stub` workers) and 1 tool test; 75 in total.
+- `guard` looks for files with a missing deliverable's name written during the run elsewhere under the working
+  directory (`find -newer` a mark touched at the worker's start) and names them in each checkpoint and push-back; at
+  the end, a single candidate is copied to the required path (metric `guard_moved`).
+- Tests: 6 ON/OFF simulation tests (`quitter`, `stub`, `misplacer` workers) and 1 tool test; 77 in total.
 - Not yet measured: the running ablation g1 is pinned to 7e2de6f and does not include this change.
 
 ## prescore (24 Nov 2026)

@@ -709,6 +709,7 @@ class Workspace:
     self.tools_path: str | None = None
     self.deliverable_paths: list[str] = []
     self.start_prints: dict[str, str] = {}  # guard: deliverable files present before the worker started
+    self.start_mark = ""  # guard: a file touched when the worker started (find -newer)
     self.vision = VISION != "off"
     # endpoint quirks learned from 400 responses, shared by every role so each is paid for once
     self.quirks: dict[str, Any] = {}
@@ -963,6 +964,48 @@ class Workspace:
     """guard: remember the deliverable files that exist before the worker starts (a starter stub, a template in place),
     so that a file still identical to its starting state counts as not delivered."""
     self.start_prints = await self.prints(await self.ensure_targets())
+    mark = posixpath.join(posixpath.dirname(self.tools_path) if self.tools_path else "/tmp", ".ple_start")
+    out = await self.session.exec(f"touch {shlex.quote(mark)} && echo ok", timeout_sec=30)
+    self.start_mark = mark if "ok" in out["output"] else ""
+
+  async def misplaced(self, missing: list[str]) -> dict[str, list[str]]:
+    """guard: for each missing deliverable, non-empty files with the same name written during this run elsewhere under
+    the working directory (a relative path resolved against the wrong folder is the usual cause)."""
+    if not missing or not getattr(self, "start_mark", ""):
+      return {}
+    root = self.session.workdir or "/"
+    found: dict[str, list[str]] = {}
+    for target in missing[:8]:
+      base = posixpath.basename(target.rstrip("/"))
+      if not base:
+        continue
+      cmd = (f"find {shlex.quote(root)} -maxdepth 6 \\( -path /proc -o -path /sys -o -path /dev -o -path '*/.ple*' \\)"
+             f" -prune -o -type f -name {shlex.quote(base)} -size +0 -newer {shlex.quote(self.start_mark)} -print"
+             " 2>/dev/null | head -5")
+      out = await self.session.exec(cmd, timeout_sec=60)
+      hits = [l.strip() for l in out["output"].splitlines() if l.strip().startswith("/") and l.strip() != target]
+      if hits:
+        found[target] = hits
+    return found
+
+  async def place_misplaced(self, missing: list[str]) -> list[str]:
+    """guard, at the end: copy a misplaced deliverable to its required path when exactly one candidate exists."""
+    moved = []
+    for target, hits in (await self.misplaced(missing)).items():
+      if len(hits) == 1:
+        out = await self.session.exec(f"mkdir -p {shlex.quote(posixpath.dirname(target))} && cp -p"
+                                      f" {shlex.quote(hits[0])} {shlex.quote(target)} && echo ok", timeout_sec=60)
+        if "ok" in out["output"]:
+          moved.append(f"{hits[0]} -> {target}")
+    return moved
+
+  async def misplaced_note(self, missing: list[str]) -> str:
+    found = await self.misplaced(missing)
+    if not found:
+      return ""
+    pairs = "; ".join(f"{', '.join(h[:2])} (required: {t})" for t, h in found.items())
+    return (f" Files with these names were written in this run in the wrong place: {pairs}. Relative paths resolve"
+            f" against {self.session.workdir}, not the task folder: write to the exact absolute paths above.")
 
   async def snapshot(self, action: str, name: str) -> str:
     paths = await self.ensure_targets() if action == "save" else []
@@ -1172,7 +1215,7 @@ class Agent:
             f" the file that was there at the start): {', '.join(missing[:8])}. Content in a reply is not delivered;"
             " only files at these exact paths are graded. Write each one now with write_file or a script (run the"
             " script, and if the deliverable is itself a script, write it to that path), check that the file exists,"
-            " then give your summary."
+            " then give your summary." + await self.ws.misplaced_note(missing)
         ),
     })
     return True
@@ -1191,15 +1234,17 @@ class Agent:
       self.guard_marks = []  # everything exists: no more checkpoints
       return
     listed = ", ".join(missing[:8])
+    hint = await self.ws.misplaced_note(missing)
     if first:
       note = (f"\n\n[Checkpoint: about {frac:.0%} of this step's budget is used and these required deliverables do not"
               f" exist yet (or are unchanged from the starting file): {listed}. Stop exploring. In your next tool calls write a complete first version of each at"
               " its exact path, built by one script from what you already know; where a value is still unknown, use your"
               " best engineering estimate and record it as an assumption (never a placeholder in a numeric cell). Then"
-              " refine it.]")
+              " refine it." + hint + "]")
     else:
       note = (f"\n\n[Checkpoint: {frac:.0%} of this step's budget is used and these deliverables are still missing:"
-              f" {listed}. Write them now, before anything else: an imperfect file is graded, a missing file scores zero.]")
+              f" {listed}. Write them now, before anything else: an imperfect file is graded, a missing file scores zero." + hint
+              + "]")
     self.messages[-1]["content"] += note
 
   async def finish(self, why: str) -> str:
@@ -1999,6 +2044,11 @@ async def solve(session: taskbridge.Session) -> str:
 
   if "guard" in PHASES:  # never let the answer claim a deliverable that is not there
     missing = await ws.missing_targets()
+    moved = await ws.place_misplaced(missing) if missing else []
+    if moved:
+      await session.log("guard placed misplaced deliverables: " + "; ".join(moved))
+      await metric(session, phase="guard_moved", moved=len(moved))
+      missing = await ws.missing_targets()
     if missing:
       note = ("Not delivered: " + ", ".join(missing[:10]) + " could not be produced within the budget; the summary"
               " above describes intended content, not files on disk.")

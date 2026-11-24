@@ -213,6 +213,13 @@ class Script:
     return None
 
   def worker(self, k, names, last):
+    if WORKER == "misplacer":  # writes the deliverables, but under the wrong folder, and never notices
+      if not self.n["wrote"]:
+        self.n["wrote"] += 1
+        return "", ("bash", {"command": f"mkdir -p misc && printf '{GOOD_CSV}' > misc/results.csv && printf"
+                                        f" '{MEMO}\\n' > misc/memo.md"})
+      self.n["misplaced_hint"] += "wrong place" in last
+      return "Summary: wrote results.csv and memo.md.", None
     if WORKER in ("quitter", "stub"):  # answers with content pasted into the reply instead of writing files
       if "Delivery check" in last and not self.n["wrote"]:
         self.n["wrote"] += 1
