@@ -8,6 +8,14 @@ Every change that alters behaviour is measured before it becomes a default (anal
   with no deliverable after spending the budget. Simulation: without guard nothing written; with guard written at
   the first checkpoint, 34% fewer tokens.
 - 503 capacity errors get the patient 429 waits.
+- `guard` also ends the answer with "Not delivered: ..." when deliverables are missing, so the answer never claims
+  files that are not there.
+- `checks` imports Python deliverables (top level only) and reports import failures (P0: solution.py ERR_EXEC).
+- Checks, snapshots and guard read the output paths from the task text themselves; before, with neither `survey`
+  nor `spec` on, they silently checked nothing.
+- Budget stop counts the current prompt and the wrap-up call (a 60k budget was overshot by 23%).
+- Planner gets at least 5 minutes on short clocks.
+- Tests moved into `tests/` with per-feature switches (61 tests).
 
 ## 610b0c5: context-driven phases (P1-P8), all off by default
 - `index`, `spec`, `validate`, `pack`, `route`, `steps`, `checks`, `snapshot`, `assure`, `research` switches;

@@ -1,0 +1,134 @@
+"""Tests for the container-side helpers in harness/ple_tools.py (index, search, context, check, snapshot)."""
+import json
+import os
+import subprocess
+import sys
+import zipfile
+
+import pytest
+
+TOOLS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "ple_tools.py")
+
+
+def tool(*args, home=None):
+  # a private copy per test, so the index and snapshots live in the test's own folder
+  return subprocess.run([sys.executable, "-I", home or TOOLS, *map(str, args)], capture_output=True, text=True,
+                        timeout=120).stdout
+
+
+@pytest.fixture()
+def ws(tmp_path):
+  home = tmp_path / "tools"
+  home.mkdir()
+  (home / "ple_tools.py").write_text(open(TOOLS).read())
+  w = tmp_path / "work"
+  (w / "inputs" / "archive").mkdir(parents=True)
+  (w / "inputs" / "Design_Criteria_Rev1.txt").write_text("DESIGN CRITERIA Rev 1\nAllowable bearing pressure 2500 psf.\n")
+  (w / "inputs" / "Design_Criteria_Rev2.txt").write_text("DESIGN CRITERIA Rev 2\nAllowable bearing pressure 3000 psf.\n")
+  (w / "inputs" / "archive" / "Geotech_SUPERSEDED.txt").write_text("Allowable bearing pressure 2000 psf.\n")
+  (w / "inputs" / "copy_a" ).mkdir()
+  (w / "inputs" / "copy_a" / "README.txt").write_text("templates readme")
+  (w / "inputs" / "README.txt").write_text("library readme, different")
+  (w / "template.csv").write_text("item,value\nA,1\nB,2\n")
+  return {"home": str(home / "ple_tools.py"), "work": w, "tmp": tmp_path}
+
+
+@pytest.mark.feature("index")
+def test_index_dedups_and_finds_families(ws):
+  (ws["work"] / "inputs" / "dup.txt").write_text("DESIGN CRITERIA Rev 2\nAllowable bearing pressure 3000 psf.\n")
+  out = tool("index", ws["work"], home=ws["home"])
+  assert out.startswith("indexed") and "1 document families" in out  # README in two folders is not a family
+
+
+@pytest.mark.feature("index")
+def test_search_ranks_latest_revision_and_marks_older(ws):
+  tool("index", ws["work"], home=ws["home"])
+  hits = json.loads(tool("search", "allowable bearing pressure 3000", "--json", "--k", "5", home=ws["home"]))
+  assert hits[0]["path"].endswith("Rev2.txt") and hits[0]["latest"] is True
+  older = [h for h in hits if h["path"].endswith("Rev1.txt")]
+  assert older and older[0]["latest"] is False and older[0]["freshness"] < hits[0]["freshness"]
+  sup = [h for h in hits if "SUPERSEDED" in h["path"]]
+  assert sup and sup[0]["confidence"] < 0.5
+
+
+@pytest.mark.feature("validate")
+def test_context_reports_family_flag_missing_and_conflict(ws):
+  tool("index", ws["work"], home=ws["home"])
+  instr = ws["tmp"] / "instruction.md"
+  instr.write_text(f"Write {ws['work']}/output/memo.md. See also Field_Notes_2026.pdf.\nUse template.csv.")
+  terms = ws["tmp"] / "terms.txt"
+  terms.write_text("allowable bearing pressure\n")
+  out = tool("context", "--instruction", instr, "--terms", terms, home=ws["home"])
+  assert "Document families with several versions (1)" in out and "Rev2.txt" in out.split("; older:")[0]
+  assert "Geotech_SUPERSEDED.txt [superseded]" in out
+  assert "- Field_Notes_2026.pdf" in out and "memo.md" not in out.split("not in the workspace")[-1]
+  assert "Possible conflicts" in out and "psf" in out
+
+
+@pytest.mark.feature("checks")
+def test_check_catches_broken_deliverables(ws):
+  o = ws["tmp"] / "out"
+  o.mkdir()
+  (o / "copy.csv").write_text((ws["work"] / "template.csv").read_text())
+  (o / "data.csv").write_text("item,value\nA,1\nB,TBD\n")
+  (o / "bad.py").write_text("def f(:\n  pass\n")
+  (o / "imp.py").write_text("import module_that_is_not_there\n")
+  (o / "model.ifc").write_text("ISO-10303-21;\nDATA;\n#10=IFCWALL('g',#2,'W1',$,$,#20,$,'t');\nENDSEC;\n")
+  (o / "empty.md").write_text("")
+  with zipfile.ZipFile(o / "pkg.zip", "w") as z:
+    z.writestr("notes.md", "TODO write this")
+  rep = json.loads(tool("check", o, "--roots", ws["work"], "--json", home=ws["home"]))
+  errs = {os.path.basename(f["path"].split("!")[-1]): " ".join(f["errors"]) for f in rep["files"]}
+  warns = {os.path.basename(f["path"].split("!")[-1]): " ".join(f["warnings"]) for f in rep["files"]}
+  assert "byte-identical" in warns["copy.csv"]
+  assert "placeholder" in errs["data.csv"]
+  assert "syntax error" in errs["bad.py"]
+  assert "fails when imported" in errs["imp.py"]
+  assert "no geometric Representation" in errs["model.ifc"]
+  assert "empty file" in errs["empty.md"]
+  assert "placeholder" in warns["notes.md"]
+
+
+@pytest.mark.feature("checks")
+def test_check_passes_clean_files(ws):
+  o = ws["tmp"] / "clean"
+  o.mkdir()
+  (o / "data.csv").write_text("item,value\nA,1\nB,2\n")
+  (o / "solution.py").write_text("import json\n\ndef solve():\n  return 1\n\nif __name__ == '__main__':\n  raise SystemExit(3)\n")
+  rep = json.loads(tool("check", o, "--json", home=ws["home"]))
+  assert rep["errors"] == 0
+
+
+@pytest.mark.feature("checks")
+def test_check_office_formats(ws):
+  openpyxl = pytest.importorskip("openpyxl")
+  docx = pytest.importorskip("docx")
+  o = ws["tmp"] / "office"
+  o.mkdir()
+  wb = openpyxl.Workbook()
+  sh = wb.active
+  sh.append(["item", "kN"])
+  for i in range(10):
+    sh.append([f"L{i}", i * 1.5])
+  sh.append(["L10", "TBD"])
+  sh["C2"] = "=B2*2"
+  wb.save(o / "calc.xlsx")
+  d = docx.Document()
+  d.add_paragraph("The value is TBD pending review. " * 10)
+  d.save(o / "memo.docx")
+  rep = json.loads(tool("check", o, "--json", home=ws["home"]))
+  text = json.dumps(rep)
+  assert "placeholders in 1 cells" in text and "text in a numeric column" in text
+  assert "no cached value" in text and "placeholder text: TBD" in text
+
+
+@pytest.mark.feature("snapshot")
+def test_snapshot_restores_files_and_removes_new_ones(ws):
+  o = ws["tmp"] / "deliv"
+  o.mkdir()
+  (o / "a.csv").write_text("keep")
+  assert "saved" in tool("snapshot", "save", "r1", o, home=ws["home"])
+  (o / "a.csv").unlink()
+  (o / "new.txt").write_text("junk")
+  assert "restored" in tool("snapshot", "restore", "r1", home=ws["home"])
+  assert (o / "a.csv").read_text() == "keep" and not (o / "new.txt").exists()

@@ -1,0 +1,155 @@
+"""Unit tests for harness/engine.py (pure logic). Run: tests/run.sh"""
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import engine  # noqa: E402
+import pytest  # noqa: E402
+
+SPEC = """Here it is:
+```json
+{"objective": "Check the memo", "decision_asked": "accept or reject",
+ "deliverables": [{"path": "/app/output/memo.docx", "format": "docx", "must_contain": ["decision"]}],
+ "constraints": [{"id": "C1", "text": "bearing pressure below allowable", "hard": true, "value": "3000 psf"},
+                 {"text": "use the latest revision", "hard": "false"}],
+ "acceptance": [{"text": "memo states the decision"}, "every value cited"],
+ "unknowns": ["which revision governs"], "key_terms": ["allowable bearing"],
+ "risk": "HIGH", "complexity": "weird", "ambiguity": "low"}
+```"""
+
+
+@pytest.mark.feature("spec")
+def test_parse_spec_normalises_fields():
+  s = engine.parse_spec(SPEC)
+  assert s.parsed and s.objective == "Check the memo"
+  assert s.deliverables[0]["path"] == "/app/output/memo.docx"
+  assert [c["hard"] for c in s.constraints] == [True, False]
+  assert s.constraints[1]["id"] == "C2" and [a["id"] for a in s.acceptance] == ["A1", "A2"]
+  assert (s.risk, s.complexity, s.ambiguity) == ("high", "medium", "low")
+  assert len(s.hard_constraints) == 1
+
+
+@pytest.mark.feature("spec")
+def test_parse_spec_garbage_is_unparsed():
+  s = engine.parse_spec("I think the task is about drainage.")
+  assert not s.parsed and s.deliverables == []
+
+
+@pytest.mark.feature("spec")
+def test_merge_survey_paths_adds_missing_only():
+  s = engine.parse_spec(SPEC)
+  added = engine.merge_survey_paths(s, ["/app/output/memo.docx", "/app/output/register.xlsx", "/app/output"])
+  assert added == ["/app/output/register.xlsx"]  # /app/output is a parent of known deliverables
+
+
+@pytest.mark.feature("route")
+def test_route_light_standard_deep():
+  light = engine.Spec(parsed=True, deliverables=[{"path": "/a/out.md"}], risk="low", ambiguity="low", complexity="low")
+  assert engine.choose_route(light, 3).name == "light"
+  deep = engine.parse_spec(SPEC)  # risk high
+  r = engine.choose_route(deep, 100)
+  assert r.name == "deep" and r.verify_rounds == 2 and r.assure
+  assert engine.choose_route(engine.Spec(), 3).name == "standard"  # unparsed spec never takes the light path
+  assert engine.choose_route(light, 3, override="deep").name == "deep"
+
+
+@pytest.mark.feature("pack")
+def test_select_context_budget_dedup_and_order():
+  base = "The allowable bearing pressure is 3000 psf per the geotechnical report section 4.2 table 3 " * 3
+  items = [
+      {"text": base, "relevance": 1.0, "importance": 1.0, "path": "a"},
+      {"text": base, "relevance": 0.9, "importance": 1.0, "path": "b"},  # duplicate of a
+      {"text": "Wind speed 115 mph exposure C per ASCE 7-22 chapter 26 for the roof diaphragm design " * 3,
+       "relevance": 0.8, "importance": 0.8, "path": "c"},
+      {"text": "Seismic design category D, Sds 1.0, site class D, importance factor 1.25 for the facility " * 3,
+       "relevance": 0.6, "importance": 0.8, "path": "d"},
+      {"text": "---- | ---- | ----", "relevance": 0.1, "importance": 0.1, "path": "noise"},
+  ]
+  chosen = engine.select_context(items, budget_tokens=10_000)
+  paths = [c["path"] for c in chosen]
+  assert "b" not in paths and "noise" not in paths
+  assert paths[0] == "a" and paths[-1] == "c"  # best first, second best last
+  small = engine.select_context(items, budget_tokens=120)
+  assert len(small) == 1
+
+
+@pytest.mark.feature("pack")
+def test_weights_parse():
+  w = engine.parse_weights("rel=2,noise=0,bogus=3,conf=x")
+  assert w["rel"] == 2 and w["noise"] == 0 and w["conf"] == engine.DEFAULT_WEIGHTS["conf"]
+
+
+@pytest.mark.feature("steps")
+def test_steps_parse_and_render():
+  steps = engine.parse_steps('contract...\n```json\n[{"id":"S1","objective":"read inputs","depends_on":[]},'
+                             '{"objective":"build","depends_on":["S1"],"verify":"inspect"}]\n```')
+  assert [s["id"] for s in steps] == ["S1", "S2"] and steps[1]["depends_on"] == ["S1"]
+  assert "S2 after S1" in engine.render_steps(steps)
+
+
+@pytest.mark.feature("checks")
+def test_criteria_pass_without_evidence_is_inconclusive():
+  v = engine.parse_criteria('{"criteria":[{"id":"A1","status":"PASS","evidence":""},'
+                            '{"id":"C1","status":"PASS","evidence":"memo.docx para 1 says reject"}],"overall":"PASS"}')
+  assert [c["status"] for c in v["criteria"]] == ["INCONCLUSIVE", "PASS"]
+  assert v["overall"] == "INCONCLUSIVE"  # never better than its worst part
+
+
+@pytest.mark.feature("checks")
+def test_criteria_fail_dominates_and_gaps_list():
+  v = engine.parse_criteria('{"criteria":[{"id":"C1","status":"FAIL","evidence":"B4=TBD","fix":"compute B4"},'
+                            '{"id":"A1","status":"PASS","evidence":"section 2 present in memo"}],"overall":"PASS"}')
+  assert v["overall"] == "FAIL"
+  gaps = engine.criteria_gaps(v, ["out.xlsx: placeholder"])
+  assert gaps.startswith("1. [file check]") and "compute B4" in gaps
+
+
+@pytest.mark.feature("checks")
+def test_criteria_plain_text_fallback():
+  assert engine.parse_criteria("PASS")["overall"] == "INCONCLUSIVE"
+  assert engine.parse_criteria("1. the memo is missing")["overall"] == "FAIL"
+
+
+@pytest.mark.feature("assure")
+def test_assurance_rules():
+  text = ('{"feasibility":{"status":"PASS","evidence":[{"claim":"bearing 2,100 < 3,000 psf","source":"calc.xlsx B4",'
+          '"kind":"fact"}]},"human_factors":{"status":"PASS","evidence":[{"claim":"looks fine","kind":"hypothesis"}]},'
+          '"fitness":{"status":"FAIL","critical":true,"actions":["add the decision"]}}')
+  a = engine.parse_assurance(text)
+  assert a["feasibility"]["status"] == "PASS"
+  assert a["human_factors"]["status"] == "INCONCLUSIVE"  # no sourced fact
+  assert a["decision"] == "REJECTED" and engine.blockers(a) == ["[fitness CRITICAL] add the decision"]
+
+
+@pytest.mark.feature("assure")
+def test_decide_never_averages():
+  dims = lambda f, h, x: {"feasibility": f, "human_factors": h, "fitness": x}
+  ok = {"status": "PASS", "critical": False}
+  part = {"status": "PARTIAL", "critical": False}
+  inc = {"status": "INCONCLUSIVE", "critical": False}
+  fail_nc = {"status": "FAIL", "critical": False}
+  assert engine.decide(dims(ok, ok, ok)) == "APPROVED"
+  assert engine.decide(dims(ok, ok, part)) == "CONDITIONALLY APPROVED"
+  assert engine.decide(dims(ok, inc, ok)) == "INSUFFICIENT EVIDENCE"
+  assert engine.decide(dims(ok, ok, fail_nc)) == "CONDITIONALLY APPROVED"
+  assert engine.decide(dims(ok, ok, {"status": "FAIL", "critical": True})) == "REJECTED"
+
+
+@pytest.mark.feature("roles")
+def test_role_settings():
+  r = engine.role_settings("planner:effort=high;worker:effort=medium,output=16000;bad")
+  assert r == {"planner": {"effort": "high"}, "worker": {"effort": "medium", "output": "16000"}}
+
+
+@pytest.mark.feature("route")
+def test_method_notes_by_format():
+  s = engine.Spec(deliverables=[{"path": "/a/x.xlsx", "format": "xlsx"}, {"path": "/a/y.zip", "format": "zip"}])
+  notes = engine.method_notes(s)
+  assert "Spreadsheet" in notes and "Package" in notes and "IFC" not in notes
+
+
+@pytest.mark.feature("core")
+def test_json_block_variants():
+  assert engine.parse_json_block('text {"a": 1} more') == {"a": 1}
+  assert engine.parse_json_block("```\n[1,2]\n```") == [1, 2]
+  assert engine.parse_json_block("none") is None

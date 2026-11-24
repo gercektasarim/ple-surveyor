@@ -1091,6 +1091,8 @@ def check_paths(paths: list[str], roots: list[str]) -> dict:
         one(f, f, inputs, skip)
       return
     check_file(path, r)
+    if path.endswith(".py") and "!" not in label and not r["errors"]:
+      import_check(path, r)
     if inputs and os.path.getsize(path) > 0:
       same = [p for p in inputs["by_size"].get(os.path.getsize(path), []) if os.path.realpath(p) != os.path.realpath(path)]
       if same:
@@ -1123,6 +1125,23 @@ def check_paths(paths: list[str], roots: list[str]) -> dict:
     one(p, p, input_hashes(roots, p) if roots else None, p)
   return {"files": results, "errors": sum(len(r["errors"]) for r in results),
           "warnings": sum(len(r["warnings"]) for r in results)}
+
+
+def import_check(path: str, r: dict, seconds: int = 60) -> None:
+  """Runs a Python deliverable's top level (imports, definitions) the way a grader that imports it would; its
+  `if __name__ == "__main__"` block does not run."""
+  code = "import runpy, sys; sys.path.insert(0, sys.argv[1]); runpy.run_path(sys.argv[2], run_name='ple_check')"
+  try:
+    p = subprocess.run([sys.executable, "-c", code, os.path.dirname(os.path.abspath(path)), path],
+                       capture_output=True, text=True, timeout=seconds, cwd=os.path.dirname(os.path.abspath(path)))
+  except subprocess.TimeoutExpired:
+    r["warnings"].append(f"importing it took more than {seconds} s (heavy work at import time?)")
+    return
+  if p.returncode != 0:
+    last = [l for l in (p.stderr or "").strip().splitlines() if l.strip()]
+    r["errors"].append(f"fails when imported: {last[-1][:200] if last else 'exit code ' + str(p.returncode)}")
+  else:
+    r["info"].append("imports cleanly")
 
 
 def check_text_report(rep: dict) -> str:

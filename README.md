@@ -79,6 +79,7 @@ ImportError. Commands: `tree`, `inspect`, `xlsx [--formulas]`, `docx`, `pdf [--p
 | `ASSURE_REPORT` | `log` | With `assure`: `final` also appends the assurance summary to the final answer |
 | `RESEARCH_TOKENS`, `RESEARCH_CALLS` | `150000`, `12` | With `research`: caps per question |
 | `INDEX_SECONDS` | `240` | With `index`: time limit for building the index |
+| `GUARD_AT` | `0.35,0.6,0.85` | With `guard`: shares of the worker step at which deliverables are checked |
 | `TOKEN_BUDGET` | `0` (no cap) | Prompt + completion tokens one task may spend; split across phases like the clock, and it lowers the compaction threshold to budget/30 |
 | `VISION` | `auto` | `off` never offers `view_image`; `auto` drops it when the endpoint refuses images |
 | `MAX_FIX_ROUNDS` | `2` | Verify-and-fix rounds |
@@ -92,3 +93,12 @@ uv run python eval/run.py ../harness --env-file ../local.env       # dev set -> 
 ```
 
 The entry contains no API keys; the model URL and key arrive in `MODEL_BASE_URL` / `MODEL_API_KEY`.
+
+## Tests
+
+`tests/run.sh` runs 61 tests without Docker or a model: unit tests of `engine.py`, container-helper tests of
+`ple_tools.py`, and ON/OFF tests of every switch on a simulated task (`tests/simkit.py`: a fake session runs commands
+in a local folder, a scripted fake model answers each role, including bad answers such as placeholders, a harmful fix
+round and a PASS without evidence). Each test belongs to a feature group; groups are switched in
+`tests/features.json`, or per run with `--features a,b` / `--skip-features a,b` (or `PLE_TEST_FEATURES` /
+`PLE_SKIP_FEATURES`). A test without a known group fails the run, so no feature ships without its switch.

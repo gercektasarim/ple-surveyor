@@ -168,6 +168,7 @@ RESEARCH_TOKENS = int(os.environ.get("RESEARCH_TOKENS", "150000"))  # per ask_re
 RESEARCH_CALLS = int(os.environ.get("RESEARCH_CALLS", "12"))
 INDEX_SECONDS = int(os.environ.get("INDEX_SECONDS", "240"))
 SPEC_MIN_SEC = 180  # the specification call may use at least this long
+PLAN_MIN_SEC = 300  # ... and the planner (only matters on short clocks; on 6 h its share is far larger)
 # 'guard': shares of the worker's step (tokens or clock, whichever is further) at which missing deliverables are checked
 GUARD_AT = [float(x) for x in os.environ.get("GUARD_AT", "0.35,0.6,0.85").split(",") if x.strip()]
 EXTRA_ROOTS = ("/filesystem",)  # input trees outside the working directory that some tasks use
@@ -888,7 +889,7 @@ class Workspace:
 
   async def check(self) -> dict[str, Any]:
     """Deterministic deliverable checks: {'errors': [...], 'warnings': [...], 'text': str, 'n_errors', 'n_warnings'}."""
-    paths = self.targets()
+    paths = await self.ensure_targets()
     empty = {"errors": [], "warnings": [], "text": "", "n_errors": 0, "n_warnings": 0, "missing": []}
     if not paths or not self.tools_path:
       return {**empty, "text": "no deliverable paths known to check"}
@@ -908,8 +909,8 @@ class Workspace:
     return {"errors": errors, "warnings": warnings, "text": clip("\n".join(lines), 12000),
             "n_errors": len(errors), "n_warnings": len(warnings), "missing": missing}
 
-  async def missing_targets(self) -> list[str]:
-    """Deliverable paths that do not exist yet, are empty files, or are empty directories."""
+  async def ensure_targets(self) -> list[str]:
+    """targets(), reading the output paths from the task text when neither the survey nor the spec has run."""
     if not self.targets() and self.tools_path and not getattr(self, "_paths_probed", False):
       self._paths_probed = True
       base = posixpath.dirname(self.tools_path)
@@ -920,7 +921,11 @@ class Workspace:
           for line in report.splitlines()
           if line.startswith(("MISSING ", "FILE ", "DIR "))
       ]
-    paths = self.targets()
+    return self.targets()
+
+  async def missing_targets(self) -> list[str]:
+    """Deliverable paths that do not exist yet, are empty files, or are empty directories."""
+    paths = await self.ensure_targets()
     if not paths:
       return []
     script = "; ".join(
@@ -931,7 +936,8 @@ class Workspace:
     return [line.strip() for line in out["output"].splitlines() if line.strip()]
 
   async def snapshot(self, action: str, name: str) -> str:
-    return await self.run_tools("snapshot", action, name, *(self.targets() if action == "save" else []), timeout=300)
+    paths = await self.ensure_targets() if action == "save" else []
+    return await self.run_tools("snapshot", action, name, *paths, timeout=300)
 
   def find_mcp(self, query: str) -> str:
     words = [w for w in re.split(r"[^a-z0-9]+", query.lower()) if w]
@@ -1088,7 +1094,10 @@ class Agent:
 
   def out_of_tokens(self) -> bool:
     """True when the next call (the prompt as it stands plus a reply) no longer fits this step's tokens."""
-    need = (self.prompt_tokens or self.estimate_prompt_tokens()) + MIN_OUTPUT
+    # the prompt as it stands now (the last call's size plus the tool results added since), and room for both this
+    # call and the wrap-up call that follows a stop, so stopping never overshoots the budget
+    prompt = max(self.prompt_tokens, self.estimate_prompt_tokens())
+    need = 2 * (prompt + MIN_OUTPUT)
     if self.cap_tokens and self.used + need > self.cap_tokens:
       return True
     room = self.step_tokens()
@@ -1750,10 +1759,13 @@ async def solve(session: taskbridge.Session) -> str:
 
   # ---- planning, with design assurance (gate 1)
   plan = plan_text = design_note = ""
-  if do_plan and time_for(left_at(1 - PLAN_SHARE), tokens_at(1 - PLAN_SHARE)):
+  left_now = session.time_left()
+  plan_until = left_at(1 - PLAN_SHARE) if left_now is None else min(
+      left_at(1 - PLAN_SHARE), max(finish_margin, left_now - PLAN_MIN_SEC))
+  if do_plan and time_for(plan_until, tokens_at(1 - PLAN_SHARE)):
     planner = Agent(
         ws, PLANNER_SYSTEM.format(**fmt) + (engine.STEPS_NOTE if "steps" in PHASES else ""), enriched,
-        role_tools(ws, write=False), left_at(1 - PLAN_SHARE), name="planner",
+        role_tools(ws, write=False), plan_until, name="planner",
         tokens_until=tokens_at(1 - PLAN_SHARE),
         wrap_up="Stop inspecting and reply now with the deliverable contract from what you have seen so far; mark"
         " anything you could not check as 'to confirm'.",
@@ -1923,6 +1935,14 @@ async def solve(session: taskbridge.Session) -> str:
       summary = f"{summary}\n\n{engine.render_assurance(final, 'Engineering assurance (harness review)')}"
       session.final_message = summary
 
+  if "guard" in PHASES:  # never let the answer claim a deliverable that is not there
+    missing = await ws.missing_targets()
+    if missing:
+      note = ("Not delivered: " + ", ".join(missing[:10]) + " could not be produced within the budget; the summary"
+              " above describes intended content, not files on disk.")
+      summary = f"{summary}\n\n{note}" if summary else note
+      session.final_message = summary
+    await metric(session, phase="guard_end", missing=len(missing))
   if TOKEN_BUDGET:
     await session.log(f"tokens: {ws.spent} of {TOKEN_BUDGET} budgeted")
   await metric(session, phase="end", tokens=ws.spent, seconds=round(time.monotonic() - t_start), rounds=rounds,

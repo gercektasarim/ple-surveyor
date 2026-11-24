@@ -1,0 +1,323 @@
+"""ON/OFF tests for every harness switch, on the simulated task (tests/simkit.py). Run: tests/run.sh (from the harness folder)
+
+Each group checks that its switch, when on, produces its behaviour, and when off, leaves no trace of it.
+Simulation results are cached per configuration, so groups that share a configuration share one run.
+"""
+import functools
+import json
+
+import pytest
+
+import simkit
+
+ALL = "survey,index,spec,validate,pack,route,steps,plan,work,verify,checks,snapshot,audit,assure,research,guard"
+LEGACY = "survey,plan,work,verify,audit"
+
+
+@functools.lru_cache(maxsize=None)
+def sim(phases, env=(), worker="normal", badfix=False):
+  return simkit.run(phases, dict(env), worker, badfix)
+
+
+def phases_of(r):
+  return {m["phase"]: m for m in r["metrics"]}
+
+
+def full():
+  return sim(ALL, (("ROUTE", "deep"), ("TOKEN_BUDGET", "3000000"), ("ASSURE_REPORT", "final"),
+                   ("ROLE_SETTINGS", "planner:effort=high")), badfix=True)
+
+
+def plain():
+  return sim("work")
+
+
+def legacy():
+  return sim(LEGACY, badfix=True)
+
+
+def worker_prompt(r):
+  return r["seen"]["worker"]["user"]
+
+
+# ---------------------------------------------------------------- core and budget
+
+@pytest.mark.feature("core")
+def test_plain_tool_loop_delivers():
+  r = plain()
+  assert r["files"]["results.csv"] and r["files"]["memo.md"]
+  assert set(r["roles"]) <= {"worker", "wrote", "fixed"}
+
+
+@pytest.mark.feature("core")
+def test_everything_on_runs_end_to_end():
+  r = full()
+  assert phases_of(r)["end"]["rounds"] >= 1 and r["files"]["results.csv"]
+
+
+@pytest.mark.feature("budget")
+def test_budget_on_is_respected_and_logged():
+  r = sim("work", (("TOKEN_BUDGET", "60000"),), worker="explorer")
+  end = phases_of(r)["end"]
+  assert end["tokens"] <= 60000
+  assert any(l.startswith("tokens: ") and "budgeted" in l for l in r["logs"])
+
+
+@pytest.mark.feature("budget")
+def test_budget_off_has_no_budget_log():
+  assert not any("budgeted" in l for l in plain()["logs"])
+
+
+# ---------------------------------------------------------------- survey
+
+@pytest.mark.feature("survey")
+def test_survey_on_adds_workspace_inventory():
+  assert "## Workspace survey" in worker_prompt(legacy())
+
+
+@pytest.mark.feature("survey")
+def test_survey_off_no_inventory():
+  assert "## Workspace survey" not in worker_prompt(plain())
+
+
+# ---------------------------------------------------------------- P1 index and spec
+
+@pytest.mark.feature("index")
+def test_index_on_builds_and_offers_search():
+  r = sim("index,work")
+  assert phases_of(r)["index"]["ok"] is True
+  assert "search_docs" in r["seen"]["worker"]["tools"]
+
+
+@pytest.mark.feature("index")
+def test_index_off_no_search_tool():
+  assert "search_docs" not in plain()["seen"]["worker"]["tools"]
+
+
+@pytest.mark.feature("spec")
+def test_spec_on_parsed_without_tools_and_shown_to_worker():
+  r = sim("spec,work")
+  s = phases_of(r)["spec"]
+  assert s["parsed"] and s["deliverables"] == 2 and s["hard"] == 1
+  assert r["seen"]["spec"]["tools"] == []
+  assert any(c["role"] == "spec" and not c["has_tools"] for c in r["calls"])
+  assert "## Task specification" in worker_prompt(r)
+
+
+@pytest.mark.feature("spec")
+def test_spec_off_no_spec_call():
+  r = plain()
+  assert "spec" not in r["roles"] and "## Task specification" not in worker_prompt(r)
+
+
+# ---------------------------------------------------------------- P2 validate and pack
+
+@pytest.mark.feature("validate")
+def test_validate_on_finds_family_superseded_and_missing_input():
+  r = sim("index,spec,validate,work")
+  v = phases_of(r)["validate"]
+  assert v["families"] == 1 and v["flagged"] >= 1 and v["missing"] == 1
+  assert "## Context check" in worker_prompt(r) and "Field_Notes_2026.pdf" in worker_prompt(r)
+
+
+@pytest.mark.feature("validate")
+def test_validate_off_no_context_check():
+  r = sim("index,spec,work")
+  assert "validate" not in phases_of(r) and "## Context check" not in worker_prompt(r)
+
+
+@pytest.mark.feature("pack")
+def test_pack_on_selects_sourced_passages():
+  r = sim("index,spec,pack,work")
+  p = phases_of(r)["pack"]
+  assert p["chosen"] >= 1 and p["tokens"] <= 6000
+  assert "## Context pack" in worker_prompt(r) and "Design_Criteria_Rev2.txt" in worker_prompt(r)
+
+
+@pytest.mark.feature("pack")
+def test_pack_off_no_pack():
+  r = sim("index,spec,work")
+  assert "pack" not in phases_of(r) and "## Context pack" not in worker_prompt(r)
+
+
+@pytest.mark.feature("pack")
+def test_pack_respects_its_token_size():
+  r = sim("index,spec,pack,work", (("PACK_TOKENS", "120"),))
+  assert phases_of(r)["pack"]["tokens"] <= 160
+
+
+# ---------------------------------------------------------------- P3 route, steps, plan
+
+@pytest.mark.feature("route")
+def test_route_light_skips_planner_and_assurance():
+  r = sim("spec,route,plan,work,verify,assure", (("ROUTE", "light"),))
+  ro = phases_of(r)["route"]
+  assert ro["route"] == "light" and ro["plan"] is False and ro["assure"] is False
+  assert "planner" not in r["roles"] and "design" not in r["roles"]
+
+
+@pytest.mark.feature("route")
+def test_route_auto_reads_the_spec_and_adds_method_notes():
+  r = sim("spec,route,plan,work")
+  assert phases_of(r)["route"]["route"] in ("standard", "deep")  # risk high in the spec: never light
+  assert "## Method notes" in worker_prompt(r)
+
+
+@pytest.mark.feature("route")
+def test_route_off_planner_still_runs():
+  r = sim("spec,plan,work")
+  assert "route" not in phases_of(r) and r["roles"].get("planner", 0) >= 1
+
+
+@pytest.mark.feature("steps")
+def test_steps_on_parses_plan_and_offers_progress_tool():
+  r = sim("plan,steps,work")
+  assert phases_of(r)["steps"]["steps"] == 2
+  assert "plan_status" in r["seen"]["worker"]["tools"]
+  assert "## Execution plan" in worker_prompt(r) and "```json" not in worker_prompt(r)
+
+
+@pytest.mark.feature("steps")
+def test_steps_off_no_progress_tool():
+  r = sim("plan,work")
+  assert "plan_status" not in r["seen"]["worker"]["tools"] and "steps" not in phases_of(r)
+
+
+@pytest.mark.feature("plan")
+def test_plan_on_contract_reaches_worker():
+  assert "## Deliverable contract (from the planner)" in worker_prompt(sim("plan,work"))
+
+
+@pytest.mark.feature("plan")
+def test_plan_off_no_planner():
+  r = plain()
+  assert "planner" not in r["roles"] and "Deliverable contract" not in worker_prompt(r)
+
+
+# ---------------------------------------------------------------- P4 role settings and snapshot
+
+@pytest.mark.feature("roles")
+def test_role_settings_on_reach_the_request():
+  r = sim("plan,work", (("ROLE_SETTINGS", "planner:effort=low;worker:output=3000"),))
+  assert r["seen"]["planner"]["effort"] == "low"
+  assert r["seen"]["worker"]["max_tokens"] <= 3000
+
+
+@pytest.mark.feature("roles")
+def test_role_settings_off_defaults():
+  r = sim("plan,work")
+  assert r["seen"]["planner"]["effort"] != "low" and r["seen"]["worker"]["max_tokens"] > 3000
+
+
+@pytest.mark.feature("snapshot")
+def test_snapshot_on_rolls_back_a_harmful_fix():
+  r = sim("work,verify,checks,snapshot", badfix=True)
+  fix1 = phases_of(r)["fix1"]
+  assert fix1["rolled_back"] is True and fix1["lost"] == 1
+  assert r["files"]["memo.md"]  # restored
+
+
+@pytest.mark.feature("snapshot")
+def test_snapshot_off_harmful_fix_stays():
+  r = sim("work,verify,checks", badfix=True)
+  assert "fix1" not in phases_of(r) and r["files"]["memo.md"] is None
+
+
+# ---------------------------------------------------------------- P5 verify, checks, audit
+
+@pytest.mark.feature("verify")
+def test_verify_on_reviewer_gaps_get_fixed():
+  r = sim("work,verify")
+  assert r["roles"].get("verifier", 0) >= 1 and r["roles"].get("fixed", 0) >= 1
+  assert "TBD" not in r["files"]["results.csv"]
+
+
+@pytest.mark.feature("verify")
+def test_verify_off_no_reviewer():
+  r = plain()
+  assert "verifier" not in r["roles"] and "TBD" in r["files"]["results.csv"]
+
+
+@pytest.mark.feature("checks")
+def test_checks_on_file_check_and_evidence_verdicts():
+  r = sim("work,verify,checks")
+  v1 = phases_of(r)["verify1"]
+  assert v1["check_errors"] >= 1 and v1["INCONCLUSIVE"] == 1 and v1["parsed"]
+  assert '"criteria"' in r["seen"]["verifier"]["system"]
+  assert "Deterministic file checks" in r["seen"]["verifier"]["user"]
+
+
+@pytest.mark.feature("checks")
+def test_checks_off_legacy_reviewer_prompt():
+  r = sim("work,verify")
+  assert '"criteria"' not in r["seen"]["verifier"]["system"]
+  assert "PASS" in r["seen"]["verifier"]["system"] and "check_errors" not in phases_of(r)["verify1"]
+
+
+@pytest.mark.feature("audit")
+def test_audit_on_logs_and_checks_paths():
+  assert "audit" in phases_of(sim("work,audit"))
+
+
+@pytest.mark.feature("audit")
+def test_audit_off_no_audit():
+  assert "audit" not in phases_of(plain())
+
+
+# ---------------------------------------------------------------- P5b assurance
+
+@pytest.mark.feature("assure")
+def test_assure_on_design_gate_revises_plan_and_final_gate_corrects():
+  r = full()
+  ph = phases_of(r)
+  assert ph["assure_design1"]["decision"] == "REJECTED"
+  assert ph["assure_design2"]["decision"] in ("CONDITIONALLY APPROVED", "APPROVED")
+  assert r["roles"]["planner_answers"] == 2
+  assert ph["assure_final"]["decision"] == "REJECTED" and "assure_fix" in ph
+  assert "Engineering assurance" in r["summary"]
+
+
+@pytest.mark.feature("assure")
+def test_assure_off_no_assurance():
+  r = legacy()
+  assert not any(k.startswith("assure") for k in phases_of(r))
+  assert "design" not in r["roles"] and "final" not in r["roles"]
+
+
+# ---------------------------------------------------------------- P8 researcher
+
+@pytest.mark.feature("research")
+def test_research_on_worker_asks_and_gets_an_answer():
+  r = sim("index,work,research")
+  assert "ask_researcher" in r["seen"]["worker"]["tools"]
+  assert r["roles"].get("researcher", 0) >= 2 and "researcher" in phases_of(r)
+  assert "ask_researcher" not in r["seen"]["researcher"]["tools"]  # no recursion
+
+
+@pytest.mark.feature("research")
+def test_research_off_not_offered():
+  assert "ask_researcher" not in plain()["seen"]["worker"]["tools"]
+
+
+# ---------------------------------------------------------------- guard
+
+@pytest.mark.feature("guard")
+def test_guard_on_explorer_writes_after_checkpoint():
+  r = sim("work,guard", (("TOKEN_BUDGET", "400000"),), worker="explorer")
+  guards = [m for m in r["metrics"] if m["phase"] == "guard"]
+  assert guards and guards[0]["missing"] == 2
+  assert r["files"]["results.csv"] and r["files"]["memo.md"]
+  assert phases_of(r)["guard_end"]["missing"] == 0
+
+
+@pytest.mark.feature("guard")
+def test_guard_off_explorer_delivers_nothing():
+  r = sim("work", (("TOKEN_BUDGET", "400000"),), worker="explorer")
+  assert r["files"]["results.csv"] is None and "guard" not in phases_of(r)
+
+
+@pytest.mark.feature("guard")
+def test_guard_on_final_answer_admits_missing_files():
+  r = sim("work,guard", (("TOKEN_BUDGET", "400000"), ("GUARD_AT", "0.99")), worker="explorer")
+  assert r["files"]["results.csv"] is None
+  assert "Not delivered:" in r["final_message"] and phases_of(r)["guard_end"]["missing"] == 2

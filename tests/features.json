@@ -1,0 +1,21 @@
+{
+  "_doc": "Which feature test groups run. true = on, false = skipped. Override for one run: --features a,b (only these) or --skip-features a,b; or PLE_TEST_FEATURES / PLE_SKIP_FEATURES. Each group tests its harness switch both ON (the behaviour happens) and OFF (it does not, and nothing else breaks).",
+  "core": true,
+  "budget": true,
+  "survey": true,
+  "index": true,
+  "spec": true,
+  "validate": true,
+  "pack": true,
+  "route": true,
+  "steps": true,
+  "plan": true,
+  "roles": true,
+  "verify": true,
+  "checks": true,
+  "snapshot": true,
+  "audit": true,
+  "assure": true,
+  "research": true,
+  "guard": true
+}
