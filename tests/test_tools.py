@@ -144,3 +144,17 @@ def test_deliverables_resolves_relative_paths_and_skips_optional(ws):
                        cwd=ws["work"], timeout=60).stdout
   assert f"MISSING {ws['work']}/output/solution.py" in out and f"{ws['work']}/output/model.ifc" in out
   assert "notes.json" not in out and out.count("report.md") == 1
+
+
+@pytest.mark.feature("checks")
+def test_check_ifc_flags_missing_globalid_but_not_placements(ws):
+  p = ws["work"] / "model.ifc"
+  p.write_text("ISO-10303-21;\nDATA;\n#1=IFCCARTESIANPOINT((0.,0.,0.));\n#2=IFCAXIS2PLACEMENT3D(#1,$,$);\n"
+               "#3=IFCLOCALPLACEMENT($,#2);\n#4=IFCCOLUMN($,$,'C',$,$,#3,$,$,$);\n"
+               "#5=IFCCOLUMN('2O2Fr$t4X7Zf8NOew3FLOH',$,'D',$,$,#3,$,$,$);\nENDSEC;\nEND-ISO-10303-21;\n")
+  out = subprocess.run([sys.executable, "-I", ws["home"], "check", str(p)], capture_output=True, text=True,
+                       timeout=60).stdout
+  if "IFC IFC4" in out:  # ifcopenshell installed: the schema validator reports it
+    assert "schema violations" in out and "GlobalId" in out
+  else:
+    assert "1 entities with $ as first attribute" in out

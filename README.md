@@ -100,7 +100,7 @@ The entry contains no API keys; the model URL and key arrive in `MODEL_BASE_URL`
 
 ## Tests
 
-`tests/run.sh` runs 77 tests without Docker or a model: unit tests of `engine.py`, container-helper tests of
+`tests/run.sh` runs 78 tests without Docker or a model: unit tests of `engine.py`, container-helper tests of
 `ple_tools.py`, and ON/OFF tests of every switch on a simulated task (`tests/simkit.py`: a fake session runs commands
 in a local folder, a scripted fake model answers each role, including bad answers such as placeholders, a harmful fix
 round and a PASS without evidence). Each test belongs to a feature group; groups are switched in

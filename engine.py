@@ -362,7 +362,9 @@ METHOD_NOTES = {
     "py": "Code deliverable: follow the interface the task specifies exactly (function names, arguments, output "
           "schema); run it on the provided inputs and check its output before you finish.",
     "ifc": "IFC model: every element needs a real geometric representation and placement; check the file opens "
-           "and that no product has an empty Representation.",
+           "and that no product has an empty Representation. Create entities with ifcopenshell.api (root.create_entity "
+           "sets GlobalId; pset.add_pset + pset.edit_pset fill property sets), never a bare create_entity without "
+           "GlobalId, and run ifcopenshell.validate on the written file before you finish.",
     "dxf": "Drawing: use the layer names the task specifies; check entity counts and text with inspect after writing.",
     "pdf": "PDF: generate it from the same source as the other deliverables and check its text is extractable.",
     "csv": "CSV: the exact header the task specifies, one row per item, no empty or placeholder cells.",

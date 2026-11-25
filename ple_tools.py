@@ -844,6 +844,7 @@ def check_ifc(path: str, r: dict) -> None:
     if bare:
       r["errors"].append(f"{len(bare)} of {len(products)} products have no geometric Representation (e.g. "
                          + ", ".join(f"{e.is_a()} {getattr(e, 'Name', '') or '#' + str(e.id())}" for e in bare[:5]) + ")")
+    schema_errors(f, r)
     return
   except ImportError:
     pass
@@ -861,11 +862,48 @@ def check_ifc(path: str, r: dict) -> None:
       a = step_args(m.group(3))
       if len(a) > 6 and a[6] in ("$", "*", ""):
         bare.append(f"{m.group(2)} #{m.group(1)}")
+  roots = ("IFCPROJECT", "IFCSITE", "IFCBUILDING", "IFCBUILDINGSTOREY", "IFCPROPERTYSET", "IFCELEMENTQUANTITY",
+           "IFCFURNITURE", "IFCSYSTEM", "IFCDISTRIBUTIONSYSTEM", "IFCGROUP", "IFCZONE")
+  noid = sum(1 for m in re.finditer(r"#\d+\s*=\s*(IFC[A-Z0-9_]+)\(\s*\$\s*,", text)
+             if m.group(1) in PRODUCT_TYPES or m.group(1) in roots or m.group(1).startswith("IFCREL")
+             or m.group(1).endswith("TYPE"))
+  if noid:
+    r["errors"].append(f"{noid} entities with $ as first attribute (an IfcRoot entity without GlobalId is a schema"
+                       " violation; create elements with ifcopenshell.api root.create_entity or pass"
+                       " GlobalId=ifcopenshell.guid.new())")
   r["info"].append(f"{n} building elements (text scan)")
   if n == 0:
     r["errors"].append("no building elements in the model")
   if bare:
     r["errors"].append(f"{len(bare)} of {n} elements have no geometric Representation ($): {', '.join(bare[:5])}")
+
+
+def schema_errors(f, r: dict) -> None:
+  """IFC schema (EXPRESS attribute) validation with ifcopenshell.validate, grouped by attribute."""
+  try:
+    import ifcopenshell.validate as validate  # type: ignore
+
+    log = validate.json_logger()
+    validate.validate(f, log, express_rules=False)
+  except Exception as exc:  # pylint: disable=broad-except
+    r["warnings"].append(f"schema validation not run: {type(exc).__name__}: {exc}"[:200])
+    return
+  if not log.statements:
+    r["info"].append("schema: valid")
+    return
+  groups: dict = {}
+  for st in log.statements:
+    key = (str(st.get("message", "")).splitlines()[0][:60], str(st.get("attribute") or "")[:60])
+    groups[key] = groups.get(key, 0) + 1
+  top = sorted(groups.items(), key=lambda kv: -kv[1])[:6]
+  hints = []
+  if any(a.endswith(".GlobalId") for (_, a), _ in top):
+    hints.append("GlobalId: use ifcopenshell.api root.create_entity, or pass GlobalId=ifcopenshell.guid.new()")
+  if any(a.endswith(".HasProperties") for (_, a), _ in top):
+    hints.append("an IfcPropertySet needs at least one property (ifcopenshell.api pset.edit_pset), or omit it")
+  r["errors"].append(f"{len(log.statements)} IFC schema violations: "
+                     + "; ".join(f"{n}x {m} {a}" for (m, a), n in top)
+                     + (". Fix: " + "; ".join(hints) if hints else ""))
 
 
 def check_xlsx(path: str, r: dict) -> None:

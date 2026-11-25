@@ -3,6 +3,16 @@
 Every change that alters behaviour is measured before it becomes a default (analysis/gate.py). Defaults in
 `submission.yaml` change only with an ACCEPT decision recorded in analysis/benchmark_history.md.
 
+## checks: IFC schema validation (25 Nov 2026)
+From ablation g2 (K0g, gemma-4-31b): data-hall-mep-routing delivered a real `solution.py`, graded ERR_VALIDATE with
+1096 schema violations. Reproduced locally (ifcopenshell 0.8.4): 793 IfcRoot entities without GlobalId (bare
+`create_entity`) and 303 empty `IfcPropertySet.HasProperties`.
+- `ple_tools.py check` runs `ifcopenshell.validate` on IFC deliverables and reports violations grouped by attribute,
+  with the fix for GlobalId and empty property sets; without ifcopenshell, a text scan counts IfcRoot entities with
+  `$` as GlobalId (placements excluded).
+- The IFC method note asks for ifcopenshell.api (GlobalId, filled property sets) and a validate run before finishing.
+- Tests: 1 tool test; 78 in total.
+
 ## guard: stubs, premature answers, relative paths (25 Nov 2026)
 From the K0 logs on gemma-4-31b (ablation g1): data-hall-mep-routing ended at 6% of its budget with the model's
 script pasted into its final answer and the shipped stub `output/solution.py` untouched (grader: stub never
