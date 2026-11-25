@@ -106,3 +106,8 @@ in a local folder, a scripted fake model answers each role, including bad answer
 round and a PASS without evidence). Each test belongs to a feature group; groups are switched in
 `tests/features.json`, or per run with `--features a,b` / `--skip-features a,b` (or `PLE_TEST_FEATURES` /
 `PLE_SKIP_FEATURES`). A test without a known group fails the run, so no feature ships without its switch.
+
+## Files
+
+`serve.py` (server, tool loop, `solve()`), `harness.py` (entry module mapping the parts; `python harness.py` = serve.py),
+`engine.py` (pure decision logic), `ple_tools.py` (container helper), `taskbridge.py` (kit bridge), `LICENSE` (Apache-2.0).
