@@ -3,6 +3,16 @@
 Every change that alters behaviour is measured before it becomes a default (analysis/gate.py). Defaults in
 `submission.yaml` change only with an ACCEPT decision recorded in analysis/benchmark_history.md.
 
+## checks: run generator scripts (27 Nov 2026)
+From ablation g4 (K3 and K4p, gemma-4-31b): data-hall-mep-routing delivered a `solution.py` that compiles and
+imports, so `checks` passed it, but the grader runs it and it crashed (`IfcRectangleProfileDef` has no `Xdim`).
+- `ple_tools.py check` runs a Python deliverable that has a `__main__` block reading `sys.argv` once, as
+  `python script <out>` in a scratch folder (240 s), reports a crash with its last line and the script line, and
+  checks the files it writes (for example the IFC schema). The deliverable's own folder is not touched.
+  `PLE_RUN_PY=0` turns it off. On the real g4 script it reports the `Xdim` error.
+- Fixed: the import check doubled a relative path.
+- Tests: 2 tool tests; 80 in total.
+
 ## checks: IFC schema validation (25 Nov 2026)
 From ablation g2 (K0g, gemma-4-31b): data-hall-mep-routing delivered a real `solution.py`, graded ERR_VALIDATE with
 1096 schema violations. Reproduced locally (ifcopenshell 0.8.4): 793 IfcRoot entities without GlobalId (bare

@@ -37,7 +37,7 @@ identity. Pure decision logic lives in `engine.py` (unit-tested without a model)
 | `pack` | context allocation | Queries from the specification retrieve passages; each gets `score = rel*Wr + conf*Wc + fresh*Wf + imp*Wi - noise*Wn` (`CONTEXT_WEIGHTS`), near-duplicates are dropped, the best fit `PACK_TOKENS` and are placed best-first, second-best-last. | 0 |
 | `route` | strategy engine | Light / standard / deep path from the specification and workspace size (`ROUTE` to force one): how many verify rounds, whether to plan and to run assurance; method notes per deliverable format. | 0 |
 | `steps` | planning engine | The planner also returns a JSON step list (id, objective, context, dependencies, expected result, risk, verification); the worker marks progress with `plan_status`. | 0 |
-| `checks` | verification engine | `ple_tools.py check`: every deliverable (and zip member) opens; placeholders; Excel error cells, text in numeric columns, formulas without cached values; IFC products without geometry; Python syntax; byte-identical template copies. The verifier then judges each criterion PASS/PARTIAL/FAIL/INCONCLUSIVE with evidence; a PASS without evidence becomes INCONCLUSIVE. | 0 (+ verifier) |
+| `checks` | verification engine | `ple_tools.py check`: every deliverable (and zip member) opens; placeholders; Excel error cells, text in numeric columns, formulas without cached values; IFC products without geometry; Python syntax and import; a generator script (a `__main__` block reading `sys.argv`) is run once as a grader would, `python script <out>` in a scratch folder, and the files it writes are checked too; byte-identical template copies. The verifier then judges each criterion PASS/PARTIAL/FAIL/INCONCLUSIVE with evidence; a PASS without evidence becomes INCONCLUSIVE. | 0 (+ verifier) |
 | `snapshot` | controlled executor | Deliverables are copied aside before each fix round and restored if the round raised the check errors or removed a deliverable. | 0 |
 | `assure` | engineering assurance | Three independent questions (feasibility, human factors, fitness for purpose) at the design gate (plan revised once on a critical failure) and the final gate (one corrective round when REJECTED). The decision is computed, never averaged: a critical FAIL rejects, missing evidence is never approval. | 1-2 + a few |
 | `guard` | controlled executor | At 35/60/85% of the worker's step (tokens or clock), checks deterministically that the deliverable paths named in the task exist, are not empty and differ from the file present at the start (a starter stub left in place counts as missing); if not, tells the worker to stop exploring and write them. A final answer given while a deliverable is missing is sent back `GUARD_STOP` times (content pasted into a reply is not a file). A file with a deliverable's name written during the run in another folder (a relative path resolved against the wrong directory) is pointed out at each checkpoint, and copied to the required path at the end when it is the only candidate. Deliverable paths come from the task text, absolute or relative to the working directory (paths the text calls optional are skipped). Aimed at the dominant P0 failure: nothing delivered. | 0 |
@@ -82,6 +82,7 @@ ImportError. Commands: `tree`, `inspect`, `xlsx [--formulas]`, `docx`, `pdf [--p
 | `INDEX_SECONDS` | `240` | With `index`: time limit for building the index |
 | `GUARD_AT` | `0.35,0.6,0.85` | With `guard`: shares of the worker step at which deliverables are checked |
 | `GUARD_STOP` | `1` | With `guard`: times a final answer is sent back while a deliverable is missing |
+| `PLE_RUN_PY` | `1` | With `checks`: run generator scripts (`0`: only compile and import them) |
 | `PRESCORE_TARGET` | `0.8` | With `prescore`: an estimated grade below this triggers the improvement round |
 | `PRESCORE_RESCORE` | `1` | With `prescore`: `0` skips the second estimate (and so the rollback) |
 | `TOKEN_BUDGET` | `0` (no cap) | Prompt + completion tokens one task may spend; split across phases like the clock, and it lowers the compaction threshold to budget/30 |
@@ -100,7 +101,7 @@ The entry contains no API keys; the model URL and key arrive in `MODEL_BASE_URL`
 
 ## Tests
 
-`tests/run.sh` runs 78 tests without Docker or a model: unit tests of `engine.py`, container-helper tests of
+`tests/run.sh` runs 80 tests without Docker or a model: unit tests of `engine.py`, container-helper tests of
 `ple_tools.py`, and ON/OFF tests of every switch on a simulated task (`tests/simkit.py`: a fake session runs commands
 in a local folder, a scripted fake model answers each role, including bad answers such as placeholders, a harmful fix
 round and a PASS without evidence). Each test belongs to a feature group; groups are switched in

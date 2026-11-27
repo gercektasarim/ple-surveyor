@@ -1141,6 +1141,11 @@ def check_paths(paths: list[str], roots: list[str]) -> dict:
     check_file(path, r)
     if path.endswith(".py") and "!" not in label and not r["errors"]:
       import_check(path, r)
+      if not r["errors"] and RUN_PY and is_generator(path):
+        tmp, made = run_check(path, r)
+        for f in made[:10]:
+          one(f, f"{label} -> {os.path.basename(f)}", None, skip)
+        shutil.rmtree(tmp, ignore_errors=True)
     if inputs and os.path.getsize(path) > 0:
       same = [p for p in inputs["by_size"].get(os.path.getsize(path), []) if os.path.realpath(p) != os.path.realpath(path)]
       if same:
@@ -1180,7 +1185,7 @@ def import_check(path: str, r: dict, seconds: int = 60) -> None:
   `if __name__ == "__main__"` block does not run."""
   code = "import runpy, sys; sys.path.insert(0, sys.argv[1]); runpy.run_path(sys.argv[2], run_name='ple_check')"
   try:
-    p = subprocess.run([sys.executable, "-c", code, os.path.dirname(os.path.abspath(path)), path],
+    p = subprocess.run([sys.executable, "-c", code, os.path.dirname(os.path.abspath(path)), os.path.abspath(path)],
                        capture_output=True, text=True, timeout=seconds, cwd=os.path.dirname(os.path.abspath(path)))
   except subprocess.TimeoutExpired:
     r["warnings"].append(f"importing it took more than {seconds} s (heavy work at import time?)")
@@ -1190,6 +1195,48 @@ def import_check(path: str, r: dict, seconds: int = 60) -> None:
     r["errors"].append(f"fails when imported: {last[-1][:200] if last else 'exit code ' + str(p.returncode)}")
   else:
     r["info"].append("imports cleanly")
+
+
+RUN_PY = os.environ.get("PLE_RUN_PY", "1") != "0"
+OUT_NAME_RE = re.compile(r"""["']([\w./-]*?([\w-]+\.(?:ifc|xlsx|xlsm|csv|json|dxf|docx|txt|md|zip)))["']""")
+
+
+def is_generator(path: str) -> bool:
+  """A script meant to be run (a `__main__` block that reads sys.argv), e.g. 'writes the model to sys.argv[1]'."""
+  try:
+    text = open(path, errors="replace").read(2_000_000)
+  except OSError:
+    return False
+  return "__main__" in text and "sys.argv" in text
+
+
+def run_check(path: str, r: dict, seconds: int = 240) -> tuple[str, list[str]]:
+  """Runs a generator script the way a grader would (`python script <out>`), in a scratch folder, and returns the
+  files it wrote there so they can be checked too. Its real output folder is not touched."""
+  import tempfile
+
+  text = open(path, errors="replace").read(2_000_000)
+  m = OUT_NAME_RE.search(text)
+  tmp = tempfile.mkdtemp(prefix="plerun")
+  out = os.path.join(tmp, m.group(2) if m else "out")
+  try:
+    p = subprocess.run([sys.executable, os.path.abspath(path), out], capture_output=True, text=True,
+                       timeout=seconds, cwd=tmp)
+  except subprocess.TimeoutExpired:
+    r["errors"].append(f"running it (python {os.path.basename(path)} {os.path.basename(out)}) took more than"
+                       f" {seconds} s")
+    return tmp, []
+  if p.returncode != 0:
+    lines = [l for l in (p.stderr or "").strip().splitlines() if l.strip()]
+    where = next((l.strip() for l in reversed(lines) if l.strip().startswith("File ") and path in l), "")
+    r["errors"].append(f"fails when run as `python {os.path.basename(path)} {os.path.basename(out)}`: "
+                       f"{lines[-1][:200] if lines else 'exit code ' + str(p.returncode)}" + (f" ({where[:160]})" if where else ""))
+    return tmp, []
+  made = sorted(os.path.join(d, f) for d, _, fs in os.walk(tmp) for f in fs)
+  r["info"].append(f"runs cleanly; wrote {len(made)} file(s)")
+  if not made:
+    r["warnings"].append("ran without error but wrote no file")
+  return tmp, made
 
 
 def check_text_report(rep: dict) -> str:

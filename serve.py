@@ -901,7 +901,7 @@ class Workspace:
     if not paths or not self.tools_path:
       return {**empty, "text": "no deliverable paths known to check"}
     roots = await self.input_roots()
-    out = await self.run_tools("check", *paths, "--roots", ",".join(roots), "--json", timeout=300)
+    out = await self.run_tools("check", *paths, "--roots", ",".join(roots), "--json", timeout=480)
     try:
       rep = json.loads(out)
     except ValueError:

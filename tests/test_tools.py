@@ -99,6 +99,40 @@ def test_check_passes_clean_files(ws):
   assert rep["errors"] == 0
 
 
+GEN_CRASH = "import sys\n\ndef build(p):\n  [][1]\n\nif __name__ == '__main__':\n  build(sys.argv[1] if len(sys.argv) > 1 else 'output/model.csv')\n"
+GEN_BAD = ("import sys\n\nif __name__ == '__main__':\n  p = sys.argv[1] if len(sys.argv) > 1 else 'output/table.csv'\n"
+           "  open(p, 'w').write('item,value\\nA,TBD\\n')\n")
+GEN_OK = ("import sys\n\nif __name__ == '__main__':\n  p = sys.argv[1] if len(sys.argv) > 1 else 'output/table.csv'\n"
+          "  open(p, 'w').write('item,value\\nA,1\\n')\n")
+
+
+@pytest.mark.feature("checks")
+def test_check_runs_generator_scripts_and_checks_their_output(ws):
+  o = ws["tmp"] / "gen"
+  o.mkdir()
+  (o / "crash.py").write_text(GEN_CRASH)
+  (o / "bad.py").write_text(GEN_BAD)
+  (o / "ok.py").write_text(GEN_OK)
+  rep = json.loads(tool("check", o, "--json", home=ws["home"]))
+  by = {os.path.basename(f["path"]): f for f in rep["files"]}
+  assert "fails when run as `python crash.py model.csv`" in " ".join(by["crash.py"]["errors"])
+  assert "IndexError" in " ".join(by["crash.py"]["errors"])
+  made = [f for f in rep["files"] if "bad.py -> table.csv" in f["path"]]
+  assert made and "placeholder" in " ".join(made[0]["errors"])  # the file the script writes is checked too
+  assert any("runs cleanly" in i for i in by["ok.py"]["info"]) and not by["ok.py"]["errors"]
+  assert sorted(os.listdir(o)) == ["bad.py", "crash.py", "ok.py"]  # its real output folder is not touched
+
+
+@pytest.mark.feature("checks")
+def test_check_run_off_only_imports(ws, monkeypatch):
+  monkeypatch.setenv("PLE_RUN_PY", "0")
+  o = ws["tmp"] / "gen"
+  o.mkdir()
+  (o / "crash.py").write_text(GEN_CRASH)
+  rep = json.loads(tool("check", o, "--json", home=ws["home"]))
+  assert rep["errors"] == 0 and "imports cleanly" in " ".join(rep["files"][-1]["info"])
+
+
 @pytest.mark.feature("checks")
 def test_check_office_formats(ws):
   openpyxl = pytest.importorskip("openpyxl")
