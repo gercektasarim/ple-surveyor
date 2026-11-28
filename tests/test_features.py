@@ -421,6 +421,8 @@ def test_reqs_on_register_reaches_the_worker():
   p = phases_of(r)["reqs"]
   assert p["rows"] == 1 and p["dropped"] >= 1 and r["seen"]["reqs"]["tools"] == []
   assert "Requirements read from the governing documents" in worker_prompt(r) and "3000 psf" in worker_prompt(r)
+  assert r["seen"]["reqs"]["effort"] is None and r["seen"]["reqs"]["max_tokens"] == 8000  # extraction: no reasoning effort
+  assert r["seen"]["worker"]["effort"] == "high"
 
 
 @pytest.mark.feature("reqs")

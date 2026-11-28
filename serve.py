@@ -168,6 +168,8 @@ REQS_PART_CHARS = int(os.environ.get("REQS_PART_CHARS", "20000"))  # document te
 REQS_MAX_CHARS = int(os.environ.get("REQS_MAX_CHARS", "400000"))  # document text read in all
 REQS_SHOW_CHARS = int(os.environ.get("REQS_SHOW_CHARS", "8000"))  # of the register shown in the prompts
 CONTEXT_WEIGHTS = engine.parse_weights(os.environ.get("CONTEXT_WEIGHTS"))
+# extraction is copying, not reasoning: at high effort one part took minutes; without effort, under 30 s (gemma-4-31b)
+ROLE_DEFAULTS = {"reqs": {"effort": "none", "output": "8000"}}
 ROLE_SETTINGS = engine.role_settings(os.environ.get("ROLE_SETTINGS"))  # "planner:effort=high;worker:output=16000"
 ASSURE_REPORT = os.environ.get("ASSURE_REPORT", "log")  # log | final: also append the assurance summary to the answer
 RESEARCH_TOKENS = int(os.environ.get("RESEARCH_TOKENS", "150000"))  # per ask_researcher call
@@ -1110,7 +1112,7 @@ class Agent:
     self.max_calls = max_calls  # 0 = no limit
     self.cap_tokens = cap_tokens  # 0 = no own cap (the task budget still applies)
     role = re.sub(r"\d+$", "", name)
-    settings = ROLE_SETTINGS.get(role, {})
+    settings = {**ROLE_DEFAULTS.get(role, {}), **ROLE_SETTINGS.get(role, {})}
     if settings.get("effort") and "effort" not in ws.quirks:  # an endpoint that refused effort keeps it off
       self.effort = {} if settings["effort"] in ("none", "off") else {"reasoning_effort": settings["effort"]}
     if settings.get("output", "").isdigit():
@@ -1817,6 +1819,7 @@ async def extract_requirements(ws: Workspace, spec: engine.Spec | None, until: f
     read += 1
     used += agent.used
     rows += found["rows"]
+    await ws.session.log(f"reqs part {read}/{len(parts)}: {len(found['rows'])} rows, {found['dropped']} dropped, {agent.used} tokens")
     dropped += found["dropped"]
   rows = engine.merge_requirements(rows)
   await metric(ws.session, phase="reqs", parts=len(parts), read=read, rows=len(rows), dropped=dropped, tokens=used,
