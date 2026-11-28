@@ -1918,8 +1918,11 @@ async def solve(session: taskbridge.Session) -> str:
 
   # ---- requirement register from the governing documents
   reqs_note = ""
+  reqs_spent = 0  # the planning steps' token floors move down by this, or the extraction would leave them nothing
   if "reqs" in PHASES and ws.indexed and time_for(left_at(1 - PLAN_SHARE), tokens_at(1 - PLAN_SHARE - REQS_SHARE)):
+    before = ws.spent
     reqs = await extract_requirements(ws, spec, left_at(1 - PLAN_SHARE), tokens_at(1 - PLAN_SHARE - REQS_SHARE))
+    reqs_spent = ws.spent - before
     if reqs:
       path = f"{posixpath.dirname(ws.tools_path or TOOLS_DIR + '/x')}/requirements.csv"
       await session.write_file(path, engine.requirements_csv(reqs))
@@ -1934,29 +1937,33 @@ async def solve(session: taskbridge.Session) -> str:
   left_now = session.time_left()
   plan_until = left_at(1 - PLAN_SHARE) if left_now is None else min(
       left_at(1 - PLAN_SHARE), max(finish_margin, left_now - PLAN_MIN_SEC))
-  if do_plan and time_for(plan_until, tokens_at(1 - PLAN_SHARE)):
+  def plan_floor(shares: float) -> int:
+    floor = tokens_at(1 - shares * PLAN_SHARE)
+    return max(token_margin, floor - reqs_spent) if TOKEN_BUDGET else 0
+
+  if do_plan and time_for(plan_until, plan_floor(1)):
     planner = Agent(
         ws, PLANNER_SYSTEM.format(**fmt) + (engine.STEPS_NOTE if "steps" in PHASES else ""), enriched,
         role_tools(ws, write=False), plan_until, name="planner",
-        tokens_until=tokens_at(1 - PLAN_SHARE),
+        tokens_until=plan_floor(1),
         wrap_up="Stop inspecting and reply now with the deliverable contract from what you have seen so far; mark"
         " anything you could not check as 'to confirm'.",
     )
     plan = await planner.run()
     await session.log(f"plan ({planner.calls} calls): {plan[:1500]}")
-    if do_assure and plan and time_for(left_at(1 - 1.5 * PLAN_SHARE), tokens_at(1 - 1.5 * PLAN_SHARE)):
+    if do_assure and plan and time_for(left_at(1 - 1.5 * PLAN_SHARE), plan_floor(1.5)):
       for attempt in (1, 2):
         design = await assure(ws, engine.ASSURE_DESIGN_SYSTEM, f"## Task\n{session.instruction}\n\n{spec_text}\n\n## Plan\n{plan}",
-                              [], left_at(1 - 1.5 * PLAN_SHARE), tokens_at(1 - 1.5 * PLAN_SHARE), f"design{attempt}")
+                              [], left_at(1 - 1.5 * PLAN_SHARE), plan_floor(1.5), f"design{attempt}")
         problems = engine.blockers(design)
         if design["decision"] != "REJECTED" or not problems:
           break
-        if attempt == 2 or not time_for(left_at(1 - 2 * PLAN_SHARE), tokens_at(1 - 2 * PLAN_SHARE)):
+        if attempt == 2 or not time_for(left_at(1 - 2 * PLAN_SHARE), plan_floor(2)):
           design_note = ("## Unresolved design-review issues\nAn assurance review found these critical issues in the plan."
                          " Resolve them; any you cannot resolve must be stated plainly in the deliverable and your summary:\n"
                          + "\n".join(f"- {b}" for b in problems))
           break
-        planner.until, planner.tokens_until = left_at(1 - 2 * PLAN_SHARE), tokens_at(1 - 2 * PLAN_SHARE)
+        planner.until, planner.tokens_until = left_at(1 - 2 * PLAN_SHARE), plan_floor(2)
         planner.messages.append({"role": "user", "content": (
             "An independent assurance review of your plan found critical problems:\n" + "\n".join(f"- {b}" for b in problems)
             + "\nRevise the whole contract to fix them, and reply with the complete revised contract.")})

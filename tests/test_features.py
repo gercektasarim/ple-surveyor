@@ -429,3 +429,9 @@ def test_reqs_on_register_reaches_the_worker():
 def test_reqs_off_no_extraction():
   r = sim("index,spec,work")
   assert "reqs" not in r["roles"] and "Requirements read from" not in worker_prompt(r)
+
+
+@pytest.mark.feature("reqs")
+def test_reqs_cost_does_not_take_the_planners_share():
+  r = sim("index,spec,reqs,plan,work", (("TOKEN_BUDGET", "1100000"), ("SIM_REQS_TOKENS", "150000")))
+  assert phases_of(r)["reqs"]["tokens"] >= 150000 and r["roles"].get("planner", 0) >= 1

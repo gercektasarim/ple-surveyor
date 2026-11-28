@@ -299,6 +299,8 @@ class FakeCompletions:
                        "effort": kw.get("reasoning_effort")})
     text, call = self.script.answer(kw)
     prompt = len(json.dumps(kw["messages"])) // 4
+    if role_of(kw["messages"][0]["content"]) == "reqs":
+      prompt = int(os.environ.get("SIM_REQS_TOKENS", prompt))  # a costly extraction, for the budget tests
     usage = types.SimpleNamespace(prompt_tokens=prompt, completion_tokens=len(text) // 4 + 20, prompt_tokens_details=None)
     items = ([chunk(content=text)] if text else []) + ([chunk(call=call)] if call else [])
     items.append(chunk(finish="tool_calls" if call else "stop"))
