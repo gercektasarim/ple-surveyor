@@ -192,3 +192,26 @@ def test_check_ifc_flags_missing_globalid_but_not_placements(ws):
     assert "schema violations" in out and "GlobalId" in out
   else:
     assert "1 entities with $ as first attribute" in out
+
+
+@pytest.mark.feature("pack")
+def test_search_many_queries_stay_parseable(ws):
+  for i in range(12):
+    (ws["work"] / "inputs" / f"spec_{i}.txt").write_text(f"bearing pressure clause {i}\n" + f"footing soil {i} " * 90)
+  tool("index", ws["work"], home=ws["home"])
+  q = ws["tmp"] / "q.txt"
+  q.write_text("bearing pressure footing soil\n" * 6)
+  out = tool("search", "-", "--queries", q, "--k", "5", home=ws["home"])
+  assert len(out) > 20000 and len(json.loads(out)) == 6  # past the text cap and still one JSON document
+
+
+@pytest.mark.feature("reqs")
+def test_corpus_takes_governing_prose_only(ws):
+  inp = ws["work"] / "inputs"
+  (inp / "Standard_Rev1.txt").write_text("The cover shall be 2 in.\n")
+  (inp / "Standard_Rev2.txt").write_text("The cover shall be 3 in.\n")
+  (inp / "task.md").write_text("You must deliver a report.\n")
+  tool("index", ws["work"], home=ws["home"])
+  man = json.loads(tool("corpus", ws["tmp"] / "corpus", home=ws["home"]))
+  text = "".join(open(p["path"]).read() for p in man["parts"])
+  assert "3 in" in text and "2 in" not in text and "2000 psf" not in text and "deliver a report" not in text

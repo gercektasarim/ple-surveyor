@@ -35,6 +35,7 @@ identity. Pure decision logic lives in `engine.py` (unit-tested without a model)
 | `spec` | task analyzer | One tool-free call turns the task and survey into a JSON specification: deliverables (path, format, required content, template), constraints (hard or not, value, source), acceptance criteria, open points, search terms, risk/complexity/ambiguity. Survey paths the model missed are merged back. | 1 |
 | `validate` | context validator | Deterministic report: revision families and their latest member, documents marked superseded/void/draft, files the task names that are absent, possible value conflicts for the hard constraints. The worker keeps an assumption register. | 0 |
 | `pack` | context allocation | Queries from the specification retrieve passages; each gets `score = rel*Wr + conf*Wc + fresh*Wf + imp*Wi - noise*Wn` (`CONTEXT_WEIGHTS`), near-duplicates are dropped, the best fit `PACK_TOKENS` and are placed best-first, second-best-last. | 0 |
+| `reqs` | requirement register | Needs `index`. One tool-free call per part of the governing prose documents (superseded and older versions left out, most requirement wording first) lists document, clause, requirement, value, unit and what it binds. Rows whose clause number or value does not occur in the text read are dropped or blanked. The worker gets the rows as a design checklist and as the basis of any register the task asks for. At most `REQS_SHARE` of the token budget. | 1 per part |
 | `route` | strategy engine | Light / standard / deep path from the specification and workspace size (`ROUTE` to force one): how many verify rounds, whether to plan and to run assurance; method notes per deliverable format. | 0 |
 | `steps` | planning engine | The planner also returns a JSON step list (id, objective, context, dependencies, expected result, risk, verification); the worker marks progress with `plan_status`. | 0 |
 | `checks` | verification engine | `ple_tools.py check`: every deliverable (and zip member) opens; placeholders; Excel error cells, text in numeric columns, formulas without cached values; IFC products without geometry; Python syntax and import; a generator script (a `__main__` block reading `sys.argv`) is run once as a grader would, `python script <out>` in a scratch folder, and the files it writes are checked too; byte-identical template copies. The verifier then judges each criterion PASS/PARTIAL/FAIL/INCONCLUSIVE with evidence; a PASS without evidence becomes INCONCLUSIVE. | 0 (+ verifier) |
@@ -75,6 +76,7 @@ ImportError. Commands: `tree`, `inspect`, `xlsx [--formulas]`, `docx`, `pdf [--p
 | `COMPACT_AT_TOKENS` | `150000` | Prompt size that triggers compaction |
 | `ROUTE` | `auto` | With `route`: `light`, `standard` or `deep` forces a path |
 | `PACK_TOKENS` | `6000` | With `pack`: size of the context pack |
+| `REQS_SHARE` / `REQS_MAX_CHARS` | `0.15` / `400000` | With `reqs`: most of the token budget, and most document text, the extraction may use (`REQS_PART_CHARS` 20000 per call, `REQS_SHOW_CHARS` 8000 shown in prompts) |
 | `CONTEXT_WEIGHTS` | `rel=1,conf=0.4,fresh=0.4,imp=0.6,noise=0.6` | With `pack`: weights of the context score |
 | `ROLE_SETTINGS` | (none) | Per role effort and output cap, e.g. `planner:effort=high;worker:effort=medium,output=16000` |
 | `ASSURE_REPORT` | `log` | With `assure`: `final` also appends the assurance summary to the final answer |
@@ -101,7 +103,7 @@ The entry contains no API keys; the model URL and key arrive in `MODEL_BASE_URL`
 
 ## Tests
 
-`tests/run.sh` runs 80 tests without Docker or a model: unit tests of `engine.py`, container-helper tests of
+`tests/run.sh` runs 85 tests without Docker or a model: unit tests of `engine.py`, container-helper tests of
 `ple_tools.py`, and ON/OFF tests of every switch on a simulated task (`tests/simkit.py`: a fake session runs commands
 in a local folder, a scripted fake model answers each role, including bad answers such as placeholders, a harmful fix
 round and a PASS without evidence). Each test belongs to a feature group; groups are switched in

@@ -183,3 +183,21 @@ def test_prescore_open_hard_constraint_caps_item():
 def test_prescore_unparsable_reply():
   ps = engine.parse_prescore("I think it is fine.")
   assert not ps["parsed"] and ps["score"] == 0.0 and ps["losses"] == []
+
+
+@pytest.mark.feature("reqs")
+def test_requirements_are_checked_against_the_text_read():
+  src = "=== DOCUMENT: std.txt ===\n5.3.2 Earth ambient shall be 27.4 C. Load not to exceed 1,500 lb (Table 4).\n"
+  reply = json.dumps([
+      {"document": "std.txt", "clause": "5.3.2", "requirement": "Earth ambient", "value": "27.4", "unit": "C"},
+      {"document": "x", "clause": "Table 4", "requirement": "Load limit", "value": "1500", "unit": "lb"},
+      {"document": "std.txt", "clause": "7.1", "requirement": "not in the text"},
+      {"document": "std.txt", "clause": "5.3", "requirement": "prefix of a clause is not that clause"},
+      {"document": "std.txt", "clause": "", "requirement": "made-up value", "value": "99"},
+  ])
+  got = engine.parse_requirements(reply, src, ["std.txt"])
+  assert [r["clause"] for r in got["rows"]] == ["5.3.2", "Table 4", ""] and got["dropped"] == 2
+  assert got["rows"][1]["value"] == "1500" and got["rows"][2]["value"] == ""
+  rows = engine.merge_requirements(got["rows"] + got["rows"])
+  assert len(rows) == 3 and engine.requirements_csv(rows).startswith("document,clause,requirement")
+  assert "more rows: read /x.csv" in engine.render_requirements(rows, "/x.csv", 600)

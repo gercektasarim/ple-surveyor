@@ -26,6 +26,7 @@ Usage (always `python3 /tmp/.ple/ple_tools.py <command> ...`):
   deliverables <text-file>    absolute output paths mentioned in a task text, and whether they exist
   index <dir>... [--seconds N]  build the passage index of every document (BM25), with revision/status per file
   search <query> [--k N] [--path substr] [--json]   ranked passages with source, revision and status
+  corpus <outdir> [part_chars] [max_chars]   governing documents cut into parts for requirement extraction (JSON)
   context [--instruction f] [--terms f]  revision families, flagged documents, missing named files, value conflicts
   check <path>... [--roots a,b] [--json]  deterministic deliverable checks (opens, placeholders, errors, geometry)
   snapshot save|restore <name> [paths...]  copy deliverables aside and put them back
@@ -43,6 +44,7 @@ import zipfile
 import xml.etree.ElementTree as ET
 
 MAX_CHARS = 20_000
+JSON_CHARS = 95_000  # output the harness parses: never cut to MAX_CHARS (the kit itself keeps 100,000 bytes)
 NOISE_DIRS = {".git", "__pycache__", "node_modules", ".cache", ".venv", "venv", ".apps_data"}
 
 
@@ -1289,12 +1291,69 @@ def snapshot(action: str, name: str, paths: list[str]) -> str:
   return f"unknown snapshot action {action!r} (save|restore)"
 
 
+# ---------------------------------------------------------------------------- corpus for requirement extraction
+
+NOT_REQUIREMENT_DOCS = {"task.md", "instruction.md"}  # the task text itself: the model already has it
+PROSE_KINDS = {"pdf", "docx", "txt", "md", "markdown", "eml", "msg", "html", "htm", "rtf", "pptx"}
+MODAL_RE = re.compile(r"\b(shall|must|minimum|maximum|not exceed|not less than|not more than|no less than|no more than|"
+                      r"required|allowable|allowed|permitted|prohibited|not permitted|at least|limit(?:ed)? to)\b", re.I)
+
+
+def corpus(outdir: str, part_chars: int = 20_000, max_chars: int = 400_000, index_path: str = INDEX_PATH) -> str:
+  """Cuts the governing prose documents of the index into parts for requirement extraction; prints a JSON manifest.
+
+  Superseded/void documents and older versions of a family are left out. Passages without requirement wording are
+  ranked last; when the total exceeds max_chars, the parts with the least requirement wording are dropped."""
+  ix = load_index(index_path)
+  bodies: dict = collections.defaultdict(list)
+  for ch in ix["chunks"]:
+    bodies[ch["d"]].append(ch["text"])
+  parts, cur, skipped = [], {"docs": [], "text": "", "modal": 0}, []
+
+  def flush():
+    nonlocal cur
+    if cur["text"] and cur["modal"]:
+      parts.append(cur)
+    cur = {"docs": [], "text": "", "modal": 0}
+
+  for d, doc in enumerate(ix["docs"]):
+    name = os.path.basename(doc["path"])
+    if doc["kind"] not in PROSE_KINDS or name.lower() in NOT_REQUIREMENT_DOCS:
+      continue
+    if confidence_of(doc.get("status", "")) <= 0.2 or (doc.get("family_size", 1) > 1 and not doc.get("latest")):
+      skipped.append(name)
+      continue
+    for body in bodies[d]:
+      if cur["text"] and len(cur["text"]) + len(body) > part_chars:
+        flush()
+      if name not in cur["docs"]:
+        cur["docs"].append(name)
+        cur["text"] += f"=== DOCUMENT: {name} ===\n"
+      cur["text"] += body + "\n"
+      cur["modal"] += len(MODAL_RE.findall(body))
+  flush()
+  ranked = sorted(range(len(parts)), key=lambda i: parts[i]["modal"] / max(len(parts[i]["text"]), 1), reverse=True)
+  keep, total = [], 0
+  for i in ranked:
+    if total + len(parts[i]["text"]) <= max_chars:
+      keep.append(i)
+      total += len(parts[i]["text"])
+  os.makedirs(outdir, exist_ok=True)
+  manifest = []
+  for n, i in enumerate(keep):  # most requirement wording first: what a short budget reaches is the densest
+    path = os.path.join(outdir, f"part{n:03d}.txt")
+    with open(path, "w") as fh:
+      fh.write(parts[i]["text"])
+    manifest.append({"path": path, "docs": parts[i]["docs"], "chars": len(parts[i]["text"]), "modal": parts[i]["modal"]})
+  return json.dumps({"parts": manifest, "dropped_parts": len(parts) - len(keep), "skipped_documents": skipped[:20]})
+
+
 def main(argv: list[str]) -> int:
   if not argv:
     out(__doc__, MAX_CHARS)
     return 2
   cmd, args = argv[0], argv[1:]
-  limit = MAX_CHARS
+  limit = JSON_CHARS if "--json" in args or "--queries" in args else MAX_CHARS
   if "--max" in args:
     i = args.index("--max")
     limit = int(args[i + 1])
@@ -1334,6 +1393,9 @@ def main(argv: list[str]) -> int:
       flt = args[args.index("--path") + 1] if "--path" in args else ""
       hits = search(args[0], k=k, path_filter=flt)
       text = json.dumps(hits) if "--json" in args else search_text(hits)
+    elif cmd == "corpus":
+      limit = JSON_CHARS
+      text = corpus(args[0], *[int(a) for a in args[1:3]])
     elif cmd == "context":
       opt = lambda flag: args[args.index(flag) + 1] if flag in args else ""
       text = context_check(opt("--instruction"), opt("--terms"), opt("--exclude"))

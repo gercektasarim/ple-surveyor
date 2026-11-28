@@ -7,6 +7,7 @@
   "spec": true,
   "validate": true,
   "pack": true,
+  "reqs": true,
   "route": true,
   "steps": true,
   "plan": true,

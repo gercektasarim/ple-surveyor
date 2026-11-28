@@ -154,7 +154,7 @@ def prescore_json():
 
 
 def role_of(system: str) -> str:
-  for key, role in (("machine-readable specification", "spec"), ("You plan an engineering task", "planner"),
+  for key, role in (("machine-readable specification", "spec"), ("list the requirements they impose", "reqs"), ("You plan an engineering task", "planner"),
                     ("Before any work starts", "design"), ("The work is finished", "final"),
                     ("research assistant", "researcher"), ("You review an engineer", "verifier"),
                     ("estimate, before delivery", "prescore")):
@@ -190,6 +190,10 @@ class Script:
           self._count("planner_answers")
     if role == "design":
       return (assess("FAIL", "PASS", "PASS", crit=True) if k == 1 else assess("PASS", "PASS", "PARTIAL")), None
+    if role == "reqs":
+      return ('[{"document":"Design_Criteria_Rev2.txt","clause":"","requirement":"Allowable bearing pressure",'
+              '"value":"3000","unit":"psf","applies_to":"footings"},'
+              '{"document":"Design_Criteria_Rev2.txt","clause":"9.9","requirement":"invented clause","value":""}]'), None
     if role == "researcher":
       if k == 1:
         return "", ("search_docs" if "search_docs" in names else "bash",

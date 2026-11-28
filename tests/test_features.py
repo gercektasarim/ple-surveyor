@@ -413,3 +413,17 @@ def test_prescore_with_snapshot_rolls_back_a_harmful_round():
 def test_prescore_without_snapshot_keeps_the_harmful_round():
   r = sim("work,prescore", worker="psbad")
   assert not phases_of(r)["prescore_fix"]["rolled_back"] and r["files"]["memo.md"] is None
+
+
+@pytest.mark.feature("reqs")
+def test_reqs_on_register_reaches_the_worker():
+  r = sim("index,spec,reqs,work")
+  p = phases_of(r)["reqs"]
+  assert p["rows"] == 1 and p["dropped"] >= 1 and r["seen"]["reqs"]["tools"] == []
+  assert "Requirements read from the governing documents" in worker_prompt(r) and "3000 psf" in worker_prompt(r)
+
+
+@pytest.mark.feature("reqs")
+def test_reqs_off_no_extraction():
+  r = sim("index,spec,work")
+  assert "reqs" not in r["roles"] and "Requirements read from" not in worker_prompt(r)

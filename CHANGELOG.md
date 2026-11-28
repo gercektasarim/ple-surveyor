@@ -3,6 +3,14 @@
 Every change that alters behaviour is measured before it becomes a default (analysis/gate.py). Defaults in
 `submission.yaml` change only with an ACCEPT decision recorded in analysis/benchmark_history.md.
 
+## pack fix and requirement register (28 Nov 2026)
+
+- Fix: the container helper cut every output to 20,000 characters, including the JSON the harness parses. `pack` got
+  no passages whenever its search results were longer (4 of 6 measured runs: 0 passages), and a long `checks` report
+  could not be parsed. JSON output now keeps up to 95,000 characters, searches run in batches of 6 queries, and a batch
+  that still cannot be parsed is split instead of dropped. Ablations of K1-K4 before this date ran without a pack.
+- New switch `reqs` (profile K2r): requirements are extracted from the governing documents into a checked register.
+
 ## checks: run generator scripts (27 Nov 2026)
 From ablation g4 (K3 and K4p, gemma-4-31b): data-hall-mep-routing delivered a `solution.py` that compiles and
 imports, so `checks` passed it, but the grader runs it and it crashed (`IfcRectangleProfileDef` has no `Xdim`).

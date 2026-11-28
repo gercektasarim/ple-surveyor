@@ -17,7 +17,10 @@ never from a task's identity.
 
 from __future__ import annotations
 
+import collections
+import csv
 import dataclasses
+import io
 import json
 import math
 import os
@@ -185,6 +188,108 @@ def render_spec(spec: Spec) -> str:
     lines.append("Open points to settle from the files, or to state as assumptions:")
     lines += [f"- {u}" for u in spec.unknowns]
   return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------- requirement register ('reqs')
+
+REQS_SYSTEM = """You read project documents for an engineering task and list the requirements they impose on the work. \
+Do not solve the task. A requirement is a statement the design or deliverables must satisfy: a limit, minimum, maximum, \
+mandatory material or method, required check, required content, or a value that must be used. Take only what the text \
+below states; skip background, definitions and requirements about unrelated disciplines.
+Reply with one JSON array and nothing else, one object per requirement:
+[{"document": "the name after DOCUMENT:", "clause": "section, article, table or note number exactly as printed, or empty",
+  "requirement": "the requirement in at most 25 words", "value": "the number it sets, or empty", "unit": "or empty",
+  "applies_to": "what it binds, or empty"}]
+Reply [] when the text states none."""
+
+REQ_FIELDS = ("document", "clause", "requirement", "value", "unit", "applies_to")
+
+
+def _json_objects(reply: str) -> list[dict]:
+  """Every flat JSON object in the reply that states a requirement: survives a reply cut off inside the array."""
+  dec, out, i = json.JSONDecoder(), [], reply.find("{")
+  while i != -1:
+    try:
+      obj, end = dec.raw_decode(reply, i)
+    except ValueError:
+      i = reply.find("{", i + 1)
+      continue
+    if isinstance(obj, dict):
+      inner = obj.get("requirements") or obj.get("rows")
+      out += [x for x in inner if isinstance(x, dict)] if isinstance(inner, list) else [obj]
+    i = reply.find("{", end)
+  return out
+
+
+def parse_requirements(reply: str, source: str, docs: list[str]) -> dict[str, Any]:
+  """Rows of the model's reply, checked against the text it read: a clause number or a value that does not occur
+  there was not read from it. A row with an unfound clause is dropped; an unfound value is blanked."""
+  data = _json_objects(reply)
+  flat = re.sub(r"(\d),(\d{3})\b", r"\1\2", source.lower())
+  rows, dropped = [], 0
+  for item in data:
+    if not _text(item.get("requirement")):
+      continue
+    row = {k: _text(item.get(k), 240 if k == "requirement" else 80) for k in REQ_FIELDS}
+    if row["document"] not in docs:
+      if len(docs) != 1:
+        match = [d for d in docs if row["document"] and row["document"].lower() in d.lower()]
+        if len(match) != 1:
+          dropped += 1
+          continue
+        row["document"] = match[0]
+      else:
+        row["document"] = docs[0]
+    numbers = re.findall(r"\d+(?:\.\d+)*", row["clause"])
+    if numbers and not all(re.search(r"(?<![\d.])" + re.escape(n) + r"(?!\d|\.\d)", flat) for n in numbers):
+      dropped += 1
+      continue
+    values = re.findall(r"\d+(?:\.\d+)?", re.sub(r"(\d),(\d{3})\b", r"\1\2", row["value"]))
+    if values and not all(v in flat for v in values):
+      row["value"] = row["unit"] = ""
+    rows.append(row)
+  return {"rows": rows, "dropped": dropped}
+
+
+def merge_requirements(rows: list[dict]) -> list[dict]:
+  """One row per (document, clause, value, wording), in document and clause order."""
+  seen = {}
+  for r in rows:
+    key = (r["document"], r["clause"], r["value"], re.sub(r"[^a-z0-9]+", "", r["requirement"].lower())[:60])
+    seen.setdefault(key, r)
+  natural = lambda s: [(0, int(x), "") if x.isdigit() else (1, 0, x) for x in re.findall(r"\d+|\D+", s)]
+  return sorted(seen.values(), key=lambda r: (r["document"], natural(r["clause"])))
+
+
+def requirements_csv(rows: list[dict]) -> str:
+  out = io.StringIO()
+  w = csv.DictWriter(out, fieldnames=REQ_FIELDS, lineterminator="\n")
+  w.writeheader()
+  w.writerows(rows)
+  return out.getvalue()
+
+
+def render_requirements(rows: list[dict], path: str, limit: int) -> str:
+  docs = collections.Counter(r["document"] for r in rows)
+  head = (f"## Requirements read from the governing documents ({len(rows)} rows; full list in {path})\n"
+          + "; ".join(f"{d}: {n}" for d, n in docs.most_common()) + "\n"
+          "How to use it: this is your design checklist. Make the design satisfy every row that applies, and check each\n"
+          "against its value with code. If the task asks for a constraint or requirements register, build it from this\n"
+          "file in the task's columns and naming: one row per requirement that applies and that you satisfied, after\n"
+          "confirming its clause and value; leave out rows that are background. The list may be incomplete or wrong:\n"
+          "open the source where it matters, and add what you find.")
+  lines, size, shown = [], len(head), 0
+  for r in rows:
+    val = f" [{r['value']} {r['unit']}".rstrip() + "]" if r["value"] else ""
+    line = f"- {r['document']} {r['clause']}: {r['requirement']}{val}"
+    if size + len(line) + 1 > limit:
+      break
+    lines.append(line)
+    size += len(line) + 1
+    shown += 1
+  if shown < len(rows):
+    lines.append(f"(... {len(rows) - shown} more rows: read {path})")
+  return head + "\n" + "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------- P2 context check and pack

@@ -161,6 +161,12 @@ MIN_STEP_TOKENS = 40000  # ... and this many tokens
 #   spec index validate pack route steps snapshot checks assure research guard prescore
 ROUTE = os.environ.get("ROUTE", "auto")  # auto | light | standard | deep (with the 'route' phase)
 PACK_TOKENS = int(os.environ.get("PACK_TOKENS", "6000"))  # context pack size (with 'pack')
+SEARCH_BATCH = 6  # queries per helper call (with 'pack'), so the JSON stays parseable
+# 'reqs': requirement extraction from the governing documents
+REQS_SHARE = engine.env_float("REQS_SHARE", 0.15)  # most of the token budget the extraction may use
+REQS_PART_CHARS = int(os.environ.get("REQS_PART_CHARS", "20000"))  # document text per extraction call
+REQS_MAX_CHARS = int(os.environ.get("REQS_MAX_CHARS", "400000"))  # document text read in all
+REQS_SHOW_CHARS = int(os.environ.get("REQS_SHOW_CHARS", "8000"))  # of the register shown in the prompts
 CONTEXT_WEIGHTS = engine.parse_weights(os.environ.get("CONTEXT_WEIGHTS"))
 ROLE_SETTINGS = engine.role_settings(os.environ.get("ROLE_SETTINGS"))  # "planner:effort=high;worker:output=16000"
 ASSURE_REPORT = os.environ.get("ASSURE_REPORT", "log")  # log | final: also append the assurance summary to the answer
@@ -865,12 +871,35 @@ class Workspace:
 
   async def search_many(self, queries: list[str], k: int = 5) -> list[list[dict[str, Any]]]:
     base = posixpath.dirname(self.tools_path or TOOLS_DIR + "/x")
-    await self.session.write_file(f"{base}/queries.txt", "\n".join(re.sub(r"\s+", " ", q) for q in queries))
-    out = await self.run_tools("search", "-", "--queries", f"{base}/queries.txt", "--k", str(k), timeout=300)
+    lines = [re.sub(r"\s+", " ", q).strip() or "-" for q in queries]
+    results: list[list[dict[str, Any]]] = []
+    batches = [lines[i:i + SEARCH_BATCH] for i in range(0, len(lines), SEARCH_BATCH)]
+    while batches:
+      batch = batches.pop(0)
+      await self.session.write_file(f"{base}/queries.txt", "\n".join(batch))
+      out = await self.run_tools("search", "-", "--queries", f"{base}/queries.txt", "--k", str(k), timeout=300)
+      try:
+        hits = json.loads(out)
+        if len(hits) != len(batch):
+          raise ValueError("wrong number of result lists")
+        results += hits
+      except (ValueError, TypeError):  # too much output to parse: halve the batch rather than lose it
+        if len(batch) > 1:
+          half = len(batch) // 2
+          batches[:0] = [batch[:half], batch[half:]]
+        else:
+          await self.session.log(f"search failed for one query: {out[:200]}")
+          results.append([])
+    return results
+
+  async def extract_corpus(self) -> dict[str, Any]:
+    base = posixpath.dirname(self.tools_path or TOOLS_DIR + "/x")
+    out = await self.run_tools("corpus", f"{base}/corpus", str(REQS_PART_CHARS), str(REQS_MAX_CHARS), timeout=180)
     try:
       return json.loads(out)
     except ValueError:
-      return [[] for _ in queries]
+      await self.session.log(f"corpus failed: {out[:300]}")
+      return {"parts": []}
 
   async def context_report(self, spec: engine.Spec | None) -> str:
     base = posixpath.dirname(self.tools_path or TOOLS_DIR + "/x")
@@ -1764,6 +1793,37 @@ async def make_spec(ws: Workspace, task: str, until: float, tokens_until: int) -
   return spec
 
 
+async def extract_requirements(ws: Workspace, spec: engine.Spec | None, until: float, tokens_until: int) -> list[dict]:
+  """'reqs': one tool-free call per part of the governing documents lists the requirements it states. The harness
+  keeps only rows whose clause (and value) can be found in that text, and writes them to a file the worker reads."""
+  manifest = await ws.extract_corpus()
+  parts = manifest.get("parts") or []
+  rows: list[dict] = []
+  read = used = dropped = 0
+  floor = max(tokens_until, (ws.tokens_left() or 0) - int(TOKEN_BUDGET * REQS_SHARE)) if TOKEN_BUDGET else 0
+  objective = spec.objective if spec else ws.session.instruction[:600]
+  for part in parts:
+    left, tokens = ws.session.time_left(), ws.tokens_left()
+    if (left is not None and left - until < 60) or (tokens is not None and tokens - floor < part["chars"] // 3 + 3000):
+      break
+    try:
+      text = (await ws.session.read_file(part["path"])).decode("utf-8", "replace")
+    except taskbridge.TaskError as exc:
+      await ws.session.log(f"reqs: cannot read {part['path']}: {exc}")
+      continue
+    agent = Agent(ws, engine.REQS_SYSTEM, f"## The work\n{objective}\n\n## Documents\n{text}", [], until,
+                  name=f"reqs{read}", tokens_until=floor, max_calls=1, wrap_up="Reply now with the JSON array only.")
+    found = engine.parse_requirements(await agent.run(), text, part["docs"])
+    read += 1
+    used += agent.used
+    rows += found["rows"]
+    dropped += found["dropped"]
+  rows = engine.merge_requirements(rows)
+  await metric(ws.session, phase="reqs", parts=len(parts), read=read, rows=len(rows), dropped=dropped, tokens=used,
+               documents=len({r["document"] for r in rows}))
+  return rows
+
+
 async def solve(session: taskbridge.Session) -> str:
   print(
       f"task: workdir {session.workdir}, model {MODEL}, {len(session.mcp_servers)} MCP server(s), phases {sorted(PHASES)}",
@@ -1853,9 +1913,18 @@ async def solve(session: taskbridge.Session) -> str:
     await metric(session, phase="pack", queries=len(queries), candidates=len(items), chosen=len(chosen),
                  tokens=len(pack) // 4)
 
+  # ---- requirement register from the governing documents
+  reqs_note = ""
+  if "reqs" in PHASES and ws.indexed and time_for(left_at(1 - PLAN_SHARE), tokens_at(1 - PLAN_SHARE - REQS_SHARE)):
+    reqs = await extract_requirements(ws, spec, left_at(1 - PLAN_SHARE), tokens_at(1 - PLAN_SHARE - REQS_SHARE))
+    if reqs:
+      path = f"{posixpath.dirname(ws.tools_path or TOOLS_DIR + '/x')}/requirements.csv"
+      await session.write_file(path, engine.requirements_csv(reqs))
+      reqs_note = engine.render_requirements(reqs, path, REQS_SHOW_CHARS)
+
   spec_text = engine.render_spec(spec) if spec else ""
   methods = engine.method_notes(spec) if spec and "route" in PHASES else ""
-  enriched = "\n\n".join(x for x in (task, spec_text, context_note, methods, pack) if x)
+  enriched = "\n\n".join(x for x in (task, spec_text, context_note, reqs_note, methods, pack) if x)
 
   # ---- planning, with design assurance (gate 1)
   plan = plan_text = design_note = ""
