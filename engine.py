@@ -292,6 +292,18 @@ def render_requirements(rows: list[dict], path: str, limit: int) -> str:
   return head + "\n" + "\n".join(lines)
 
 
+def render_register(reg: dict) -> str:
+  """The worker's note after 'register' reviewed its register file."""
+  lines = [f"\n\n[Register review of {reg['path']}: {reg['rows']} rows, {reg['bad']} problem rows."]
+  lines += [f"- {x}" for x in reg.get("findings", [])]
+  if reg.get("uncited"):
+    lines.append("Documents in force with requirement wording and no row (requirement phrases): " + ", ".join(reg["uncited"]))
+  if reg.get("cited_documents"):
+    lines.append("Cited documents, check you have a row for each requirement that applies: " + "; ".join(reg["cited_documents"]))
+  lines.append("Fix wrong rows, add the requirements that apply and you satisfy; leave out what does not apply.]")
+  return "\n".join(lines)
+
+
 # ---------------------------------------------------------------------------- P2 context check and pack
 
 CONTEXT_CHECK_NOTE = """## Context check (deterministic, before you started)

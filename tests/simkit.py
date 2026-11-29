@@ -85,6 +85,8 @@ def make_workspace() -> str:
       "inputs/archive/Geotech_Report_SUPERSEDED.txt": "SUPERSEDED\nAllowable bearing pressure 2000 psf.\n",
       "inputs/loads.csv": "item,load_kN\nF1,120\nF2,135\nF3,150\n",
   }
+  if WORKER == "registrar":
+    os.makedirs(OUT, exist_ok=True)
   if WORKER == "stub":  # starter files the task ships in place of the deliverables
     files["output/results.csv"] = "item,load_kN,pressure_psf,ok\n"
     files["output/memo.md"] = "Stub: replace this file with the memo.\n"
@@ -92,7 +94,8 @@ def make_workspace() -> str:
   for rel, text in files.items():
     with open(os.path.join(WORK, rel), "w") as fh:
       fh.write(text)
-  return (f"Check the footing loads in {WORK}/inputs/loads.csv against the governing allowable bearing pressure, then"
+  extra = f" Also file {OUT}/constraint_register.csv." if WORKER == "registrar" else ""
+  return extra + (f"Check the footing loads in {WORK}/inputs/loads.csv against the governing allowable bearing pressure, then"
           f" write {OUT}/results.csv (columns item,load_kN,pressure_psf,ok) and a memo {OUT}/memo.md that states"
           " accept or reject in its first paragraph. See also Field_Notes_2026.pdf.")
 
@@ -233,6 +236,20 @@ class Script:
       if self.n["wrote"]:
         return "Summary: wrote output/results.csv and output/memo.md.", None
       return "All deliverables are complete:\n```csv\nitem,load_kN,pressure_psf,ok\nF1,120,1920,yes\n```", None
+    if WORKER == "registrar":  # files a thin register with wrong rows, then repairs it when reviewed
+      self.n["review"] += "Register review" in last
+      if not self.n["wrote"]:
+        self.n["wrote"] += 1
+        return "", ("write_file", {"path": "output/constraint_register.csv", "content":
+                    "requirement,document,clause,value,unit\n"
+                    "Bearing,Design_Criteria_Rev1,1,2500,psf\n"
+                    "Wind,No_Such_Standard,4.2,90,mph\n"
+                    "Bearing,Design_Criteria_Rev2,9.9,3000,psf\n"})
+      if self.n["review"] and self.n["wrote"] == 1:
+        self.n["wrote"] += 1
+        self.n["review_ok"] += all(w in last for w in ("superseded or older", "no such document", "clause not found"))
+        return "", ("bash", {"command": f"printf '{GOOD_CSV}' > output/results.csv && printf '{MEMO}\\n' > output/memo.md"})
+      return "Summary: delivered.", None
     if WORKER == "pathless":  # sends write_file without a path, then moves the kept text as told
       if not self.n["pathless"]:
         self.n["pathless"] += 1

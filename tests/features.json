@@ -19,5 +19,7 @@
   "assure": true,
   "research": true,
   "guard": true,
-  "prescore": true
+  "prescore": true,
+  "register": true,
+  "computed": true
 }

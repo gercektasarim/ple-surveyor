@@ -155,6 +155,21 @@ VISION = os.environ.get("VISION", "auto").lower()
 MAX_FIX_ROUNDS = int(os.environ.get("MAX_FIX_ROUNDS", "2"))
 PLAN_SHARE = float(os.environ.get("PLAN_SHARE", "0.08"))  # planner's share of the clock
 CHECK_SHARE = float(os.environ.get("CHECK_SHARE", "0.22"))  # time left when the worker stops
+# 'register': the task asks for a requirement register when its text matches this; at most this many reviews are sent
+REGISTER_TASK_RE = re.compile(r"(constraint|requirements?|compliance)[ _-]register|register\.(xlsx|csv)", re.I)
+REGISTER_NOTES = 3
+REGISTER_NOTE = """## The requirement register is graded work
+Build it as you design, not at the end, from the governing documents themselves:
+- go through every governing document and list each requirement it imposes that applies to this job;
+- one requirement per row: one document, one clause as the document numbers it, one value with its unit;
+- cite only documents in force (no superseded or older revision), with clause numbers you have seen in the text;
+- register what your design actually satisfies, and check those values with code.
+A register of a handful of rows misses most of what applies."""
+# 'computed': numbers in the deliverables come from scripts
+COMPUTED_NOTE = """
+Every number in a deliverable comes from code you ran: read the inputs with the script (do not retype tables from \
+memory), compute in the script, print the row count of each table you load and write, and open the written file to \
+confirm it holds the rows you expect before you report it."""
 MIN_STEP_SEC = 240  # a verify or fix step needs this long to be worth starting
 MIN_STEP_TOKENS = 40000  # ... and this many tokens
 # P1-P8 switches beyond the original five phases (all off unless named in PHASES):
@@ -1129,6 +1144,8 @@ class Agent:
     self.script_fails = 0  # guard: script runs in a row that ended in a Python error
     self.hollow_seen: set[str] = set()  # guard: header-only tables already pointed out
     self.unsaved = 0  # write_file calls without a path, kept in scratch files
+    self.register = False  # set for the worker when 'register' is on and the task asks for one
+    self.register_seen: set[str] = set()  # contents already reviewed
     self.left0: float | None = None  # clock at the start of this agent's first run
     self.max_calls = max_calls  # 0 = no limit
     self.cap_tokens = cap_tokens  # 0 = no own cap (the task budget still applies)
@@ -1203,6 +1220,8 @@ class Agent:
           await self.session.log(f"{self.name}: {call['name']} failed: {result[:300]}")
         elif self.guard and call["name"] == "bash":
           result += await self.script_note(str(args.get("command", "")), result)
+        if self.register and isinstance(args, dict) and call["name"] in ("bash", "write_file", "edit_file"):
+          result += await self.register_review()
         self.messages.append({"role": "tool", "tool_call_id": call["id"], "content": result})
       left = self.session.time_left()
       if left is not None:
@@ -1297,6 +1316,24 @@ class Agent:
     await metric(self.session, phase="guard_hollow", files=len(hollow), calls=self.calls)
     return (f"\n\n[These deliverables now hold only a header row, no data: {', '.join(hollow[:8])}. The script ran but"
             " produced nothing: print the number of rows at each step, find where they are lost, and fix it.]")
+
+  async def register_review(self) -> str:
+    """'register': review the register on disk whenever its content changes (no model call)."""
+    if len(self.register_seen) >= REGISTER_NOTES or not self.ws.indexed:
+      return ""
+    paths = await self.ws.ensure_targets()
+    if not paths:
+      return ""
+    report = engine.parse_json_block(await self.ws.run_tools("register", *paths, timeout=120))
+    notes = []
+    for reg in (report or {}).get("registers", []) if isinstance(report, dict) else []:
+      if reg["sha1"] in self.register_seen or len(self.register_seen) >= REGISTER_NOTES:
+        continue
+      self.register_seen.add(reg["sha1"])
+      await metric(self.session, phase="register", rows=reg["rows"], bad=reg["bad"], uncited=len(reg["uncited"]),
+                   calls=self.calls)
+      notes.append(engine.render_register(reg))
+    return "".join(notes)
 
   async def guard_check(self) -> None:
     """'guard': at fixed shares of the step, the required deliverables must exist, or the worker is told to write them."""
@@ -1994,7 +2031,9 @@ async def solve(session: taskbridge.Session) -> str:
 
   spec_text = engine.render_spec(spec) if spec else ""
   methods = engine.method_notes(spec) if spec and "route" in PHASES else ""
-  enriched = "\n\n".join(x for x in (task, spec_text, context_note, reqs_note, methods, pack) if x)
+  wants_register = "register" in PHASES and bool(REGISTER_TASK_RE.search(session.instruction))
+  register_note = REGISTER_NOTE if wants_register else ""
+  enriched = "\n\n".join(x for x in (task, spec_text, context_note, reqs_note, register_note, methods, pack) if x)
 
   # ---- planning, with design assurance (gate 1)
   plan = plan_text = design_note = ""
@@ -2049,7 +2088,7 @@ async def solve(session: taskbridge.Session) -> str:
           plan_note=PLAN_NOTE if plan else "",
           minutes=minutes,
           rules=ENGINEERING_RULES,
-      ),
+      ) + (COMPUTED_NOTE if "computed" in PHASES else ""),
       worker_task,
       role_tools(ws, write=True, research="research" in PHASES),
       left_at(CHECK_SHARE) if checks else finish_margin,
@@ -2057,6 +2096,7 @@ async def solve(session: taskbridge.Session) -> str:
       name="worker",
       tokens_until=tokens_at(CHECK_SHARE) if checks else token_margin,
   )
+  worker.register = wants_register
   if "guard" in PHASES:
     worker.guard_marks = sorted(GUARD_AT)
     worker.guard_stop = GUARD_STOP
@@ -2099,8 +2139,9 @@ async def solve(session: taskbridge.Session) -> str:
         done = verdict["overall"] == "PASS" and not check["errors"]
       else:
         gaps = verdict_text
-        done = verdict_text.strip("*_.# \r\n\t").upper() in ("", "PASS")
-        await metric(session, phase=f"verify{rounds}", overall="PASS" if done else "gaps", calls=verifier.calls,
+        done = verdict_text.strip("*_.# \r\n\t").upper() == "PASS"  # no reply is no verdict, not a PASS
+        await metric(session, phase=f"verify{rounds}",
+                     overall="PASS" if done else "gaps" if verdict_text.strip() else "none", calls=verifier.calls,
                      tokens=verifier.used)
       if done or not gaps.strip() or not time_for(finish_margin, token_margin):
         break

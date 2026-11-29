@@ -215,3 +215,23 @@ def test_corpus_takes_governing_prose_only(ws):
   man = json.loads(tool("corpus", ws["tmp"] / "corpus", home=ws["home"]))
   text = "".join(open(p["path"]).read() for p in man["parts"])
   assert "3 in" in text and "2 in" not in text and "2000 psf" not in text and "deliver a report" not in text
+
+
+@pytest.mark.feature("register")
+def test_register_report_reads_xlsx_inside_a_zip(ws):
+  openpyxl = pytest.importorskip("openpyxl")
+  inp = ws["work"] / "inputs"
+  (inp / "XYZ-12_procedure.txt").write_text("Section 3.3 The completion date shall be 250 days. Minimum width must be 18 in.\n"
+                                            "Section 4 The load shall not exceed 40 psf.\n")
+  tool("index", ws["work"], home=ws["home"])
+  out = ws["work"] / "output"
+  out.mkdir(exist_ok=True)
+  wb = openpyxl.Workbook()
+  wb.active.append(["document", "clause", "requirement", "value", "units"])
+  wb.active.append(["XYZ-12", "Section 3.3", "completion", "250", "days"])
+  wb.active.append(["XYZ-12", "Section 3.3", "completion", "999", "days"])
+  wb.save(ws["tmp"] / "r.xlsx")
+  with zipfile.ZipFile(out / "submission.zip", "w") as z:
+    z.write(ws["tmp"] / "r.xlsx", "constraint_register.xlsx")
+  reg = json.loads(tool("register", out / "submission.zip", home=ws["home"]))["registers"]
+  assert len(reg) == 1 and reg[0]["rows"] == 2 and reg[0]["bad"] == 1 and "999" in reg[0]["findings"][0]

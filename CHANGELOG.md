@@ -3,6 +3,13 @@
 Every change that alters behaviour is measured before it becomes a default (analysis/gate.py). Defaults in
 `submission.yaml` change only with an ACCEPT decision recorded in analysis/benchmark_history.md.
 
+## register review, computed numbers (29 Nov 2026)
+Ideas taken from public competition notebooks; their reported gains are not verified here.
+- New switch `register` (profile K2g): build note plus a deterministic review of the delivered register.
+- New switch `computed` (profile K2n): numbers in deliverables come from scripts.
+- Fix: a `verify` round with an empty verifier reply (without `steps`) was counted as PASS.
+- Not yet measured.
+
 ## lost writes, header-only tables, script error loops (29 Nov 2026)
 From g6 traces (gemma-4-31b): 27 of 83 worker `write_file` calls never reached a file, a K2r run delivered header-only
 CSVs that `guard` counted as delivered, and data-hall runs failed 25 of 26 Python executions.

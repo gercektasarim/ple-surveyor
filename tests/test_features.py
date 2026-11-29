@@ -351,6 +351,26 @@ def test_write_file_without_path_keeps_the_text():
   assert any("write_file failed (arguments ['content'])" in line for line in r["logs"])
 
 
+@pytest.mark.feature("register")
+def test_register_on_reviews_the_delivered_register():
+  r = sim("index,work,register", worker="registrar")
+  assert phases_of(r)["register"]["rows"] == 3 and phases_of(r)["register"]["bad"] == 3
+  assert r["roles"]["review_ok"] == 1 and "requirement register is graded" in r["seen"]["worker"]["user"]
+
+
+@pytest.mark.feature("register")
+def test_register_off_says_nothing():
+  r = sim("index,work", worker="registrar")
+  assert "register" not in phases_of(r) and not r["roles"].get("review")
+  assert "requirement register is graded" not in r["seen"]["worker"]["user"]
+
+
+@pytest.mark.feature("computed")
+def test_computed_switch_adds_the_rule_only_when_on():
+  assert "comes from code you ran" in sim("work,computed")["seen"]["worker"]["system"]
+  assert "comes from code you ran" not in plain()["seen"]["worker"]["system"]
+
+
 @pytest.mark.feature("guard")
 def test_guard_on_header_only_table_is_pointed_out_and_counts_as_missing():
   r = sim("work,guard", worker="hollow")

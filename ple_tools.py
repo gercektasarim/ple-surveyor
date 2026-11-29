@@ -35,6 +35,7 @@ Usage (always `python3 /tmp/.ple/ple_tools.py <command> ...`):
 from __future__ import annotations
 
 import collections
+import hashlib
 import json
 import os
 import re
@@ -1348,6 +1349,148 @@ def corpus(outdir: str, part_chars: int = 20_000, max_chars: int = 400_000, inde
   return json.dumps({"parts": manifest, "dropped_parts": len(parts) - len(keep), "skipped_documents": skipped[:20]})
 
 
+def register_rows(name: str, data: bytes) -> list[dict] | None:
+  """Rows of a requirement register (a table whose header names a document and a clause column), else None."""
+  import csv
+  import io
+
+  tables = []
+  if name.lower().endswith((".csv", ".tsv")):
+    text = data.decode("utf-8-sig", "replace")
+    tables.append(list(csv.reader(io.StringIO(text), delimiter="\t" if name.lower().endswith(".tsv") else ",")))
+  elif name.lower().endswith((".xlsx", ".xlsm")):
+    try:
+      import openpyxl  # type: ignore
+
+      wb = openpyxl.load_workbook(io.BytesIO(data), data_only=True, read_only=True)
+      for ws in wb.worksheets:
+        tables.append([["" if c is None else str(c) for c in row] for row in ws.iter_rows(values_only=True, max_row=600)])
+    except Exception:  # pylint: disable=broad-except
+      return None
+  for table in tables:
+    for i, head in enumerate(table[:5]):
+      cols = [re.sub(r"[^a-z]", "", str(c).lower()) for c in head]
+      if any(c.startswith("document") for c in cols) and any(c.startswith("clause") for c in cols):
+        rows = []
+        for line in table[i + 1:]:
+          if any(str(c).strip() for c in line):
+            rows.append({cols[j]: str(c).strip() for j, c in enumerate(line[:len(cols)]) if cols[j]})
+        return rows
+  return None
+
+
+def find_registers(paths: list[str]) -> list[tuple[str, bytes, list[dict]]]:
+  """Registers at the deliverable paths, beside them (before they are zipped) or inside a deliverable zip."""
+  files, zips = [], []
+  for p in paths:
+    folder = p if os.path.isdir(p) else os.path.dirname(p)
+    if folder and os.path.isdir(folder):
+      for f in sorted(os.listdir(folder)):
+        full = os.path.join(folder, f)
+        if f.lower().endswith((".csv", ".tsv", ".xlsx", ".xlsm")) and os.path.isfile(full) and full not in files:
+          files.append(full)
+    if p.lower().endswith(".zip") and os.path.isfile(p):
+      zips.append(p)
+  found, names = [], set()
+
+  def add(label, name, data):
+    rows = register_rows(name, data)
+    if rows is not None:
+      names.add(os.path.basename(name).lower())
+      found.append((label, data, rows))
+
+  for f in files[:60]:
+    if os.path.getsize(f) < 5_000_000:
+      with open(f, "rb") as fh:
+        add(f, f, fh.read())
+  for z in zips:
+    try:
+      with zipfile.ZipFile(z) as arc:
+        for m in arc.infolist()[:60]:
+          if m.file_size < 5_000_000 and os.path.basename(m.filename).lower() not in names:
+            add(f"{z}!{m.filename}", m.filename, arc.read(m))
+    except (zipfile.BadZipFile, OSError):
+      pass
+  return found
+
+
+def squash(text: str) -> str:
+  return re.sub(r"[^a-z0-9]", "", text.lower())
+
+
+def clause_found(clause: str, text: str) -> bool:
+  low, flat = text.lower(), re.sub(r"\s+", "", text.lower())
+  core = re.sub(r"(?i)\b(sections?|sec|clauses?|cl|articles?|art|paragraphs?|para)\b\.?|§", " ", clause)
+  for part in [x.strip().strip(".").lower() for x in re.split(r"[;,&]| and ", core) if x.strip()]:
+    if re.sub(r"\s+", "", part) in flat:
+      continue
+    marks = re.findall(r"\d+(?:\.\d+)+|\([a-z0-9]{1,5}\)|\b\d+\b", part)
+    if not marks or not all(re.search(r"(?<![\w.])" + re.escape(m) + r"(?![\w])", low) for m in marks):
+      return False
+  return True
+
+
+def register_report(paths: list[str], index_path: str = INDEX_PATH, max_findings: int = 10) -> dict:
+  """Deterministic review of a delivered requirement register against the indexed documents."""
+  ix = load_index(index_path)
+  text: dict = collections.defaultdict(list)
+  modal: dict = collections.Counter()
+  for ch in ix["chunks"]:
+    text[ch["d"]].append(f"{ch['loc']}\n{ch['text']}")
+    modal[ch["d"]] += len(MODAL_RE.findall(ch["text"]))
+  docs = ix["docs"]
+
+  def old(d):
+    return confidence_of(docs[d].get("status", "")) <= 0.2 or (docs[d].get("family_size", 1) > 1 and not docs[d].get("latest"))
+
+  stems = [squash(os.path.splitext(os.path.basename(x["path"]))[0]) for x in docs]
+  heads = [squash("\n".join(text[d])[:600]) for d in range(len(docs))]
+
+  def match(cell):
+    key = squash(re.sub(r"\.(pdf|docx|md|txt|xlsx|csv|dxf)\b", "", cell, flags=re.I))
+    if len(key) < 4:
+      return []
+    hit = [d for d, s in enumerate(stems) if s and (key in s or (len(s) >= 6 and s in key))]
+    return hit or [d for d, h in enumerate(heads) if key in h]
+
+  registers = []
+  for label, data, rows in find_registers(paths):
+    findings, cited = [], set()
+    for n, row in enumerate(rows[:400], 1):
+      get = lambda pre: next((v for k, v in row.items() if k.startswith(pre)), "")
+      document, clause, value = get("document"), get("clause"), get("value")
+      where = f"row {n} ({document[:40]} {clause[:30]})"
+      if not document or not clause:
+        findings.append(f"row {n}: empty {'document' if not document else 'clause'}")
+        continue
+      hit = match(document)
+      if not hit:
+        findings.append(f"{where}: no such document in the workspace (right only for a code adopted by reference)")
+        continue
+      live = [d for d in hit if not old(d)]
+      if not live:
+        findings.append(f"{where}: cites a superseded or older revision")
+        continue
+      cited.update(live)
+      body = "\n".join("\n".join(text[d]) for d in live)
+      if not clause_found(clause, body):
+        findings.append(f"{where}: clause not found in that document")
+      numbers = re.findall(r"\d+(?:\.\d+)?", value.replace(",", ""))
+      if len(re.split(r"[;,]", clause)) > 3 or len(numbers) > 8:
+        findings.append(f"{where}: several requirements in one row; file one per row")
+      elif numbers and not any(re.search(r"(?<![\d.])" + re.escape(x) + r"(?![\d])", body.replace(",", "")) for x in numbers):
+        findings.append(f"{where}: value {value[:30]} does not appear in that document")
+    rest = [(modal[d], os.path.basename(docs[d]["path"])) for d in range(len(docs))
+            if d not in cited and not old(d) and modal[d] >= 3 and docs[d]["kind"] in PROSE_KINDS
+            and os.path.basename(docs[d]["path"]).lower() not in NOT_REQUIREMENT_DOCS]
+    thin = [f"{os.path.basename(docs[d]['path'])}: {modal[d]} requirement phrases" for d in sorted(cited)
+            if modal[d] >= 8]
+    registers.append({"path": label, "sha1": hashlib.sha1(data).hexdigest()[:12], "rows": len(rows),
+                      "bad": len(findings), "findings": findings[:max_findings], "cited_documents": thin[:8],
+                      "uncited": [f"{name} ({count})" for count, name in sorted(rest, reverse=True)[:8]]})
+  return {"registers": registers}
+
+
 def main(argv: list[str]) -> int:
   if not argv:
     out(__doc__, MAX_CHARS)
@@ -1393,6 +1536,9 @@ def main(argv: list[str]) -> int:
       flt = args[args.index("--path") + 1] if "--path" in args else ""
       hits = search(args[0], k=k, path_filter=flt)
       text = json.dumps(hits) if "--json" in args else search_text(hits)
+    elif cmd == "register":
+      limit = JSON_CHARS
+      text = json.dumps(register_report([a for a in args if not a.startswith("--")]))
     elif cmd == "corpus":
       limit = JSON_CHARS
       text = corpus(args[0], *[int(a) for a in args[1:3]])
