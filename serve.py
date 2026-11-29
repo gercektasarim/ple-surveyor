@@ -181,6 +181,10 @@ PLAN_MIN_SEC = 300  # ... and the planner (only matters on short clocks; on 6 h 
 GUARD_AT = [float(x) for x in os.environ.get("GUARD_AT", "0.35,0.6,0.85").split(",") if x.strip()]
 # guard: how often a worker that answers while deliverables are missing is sent back to write them
 GUARD_STOP = int(os.environ.get("GUARD_STOP", "1"))
+# guard: after this many script runs in a row with a Python error (and every such step after) the worker is redirected
+SCRIPT_FAILS = 2
+# argument names some models use for write_file's path
+PATH_ALIASES = ("file_path", "filepath", "filename", "file_name", "file", "target_file")
 # 'prescore': estimated grade below this triggers one improvement round; PRESCORE_RESCORE=0 skips the second estimate
 PRESCORE_TARGET = engine.env_float("PRESCORE_TARGET", 0.8)
 PRESCORE_RESCORE = os.environ.get("PRESCORE_RESCORE", "1") != "0"
@@ -972,10 +976,23 @@ class Workspace:
         for p in paths)
     out = await self.session.exec(script, timeout_sec=60)
     missing = [line.strip() for line in out["output"].splitlines() if line.strip()]
+    if "guard" in PHASES:  # a table with a header and no rows is not a delivery
+      missing += [p for p in await self.hollow_targets() if p not in missing]
     if self.start_prints:  # a starter stub or template left in place is not a deliverable
       now = await self.prints([p for p in paths if p in self.start_prints and p not in missing])
       missing += [p for p, v in now.items() if v == self.start_prints[p]]
     return missing
+
+  async def hollow_targets(self) -> list[str]:
+    """guard: CSV/TSV deliverables that hold a header row and nothing else."""
+    paths = [p for p in await self.ensure_targets() if p.lower().endswith((".csv", ".tsv"))]
+    if not paths:
+      return []
+    script = "; ".join(
+        f'p={shlex.quote(p)}; [ -f "$p" ] && [ -s "$p" ] && [ "$(tr \'\\r\' \'\\n\' < "$p" | grep -c \'[^[:space:]]\')" -le 1 ]'
+        ' && echo "$p"' for p in paths) + "; true"
+    out = await self.session.exec(script, timeout_sec=60)
+    return [line.strip() for line in out["output"].splitlines() if line.strip() in paths]
 
   async def prints(self, paths: list[str]) -> dict[str, str]:
     """cksum (checksum and size) of each non-empty regular file among paths."""
@@ -1108,6 +1125,10 @@ class Agent:
     self.used = 0  # tokens this agent billed
     self.guard_marks: list[float] = []  # set for the worker when 'guard' is on
     self.guard_stop = 0  # guard: times a premature final answer is sent back while deliverables are missing
+    self.guard = False  # set for the worker when 'guard' is on: notes after a script run
+    self.script_fails = 0  # guard: script runs in a row that ended in a Python error
+    self.hollow_seen: set[str] = set()  # guard: header-only tables already pointed out
+    self.unsaved = 0  # write_file calls without a path, kept in scratch files
     self.left0: float | None = None  # clock at the start of this agent's first run
     self.max_calls = max_calls  # 0 = no limit
     self.cap_tokens = cap_tokens  # 0 = no own cap (the task budget still applies)
@@ -1178,6 +1199,10 @@ class Agent:
         result = await self.run_tool(call["name"], args) if isinstance(args, dict) else args
         if reply.finish == "length" and isinstance(args, str):
           result += f" Your reply hit the {self.max_output}-token output limit; write large files in parts."
+        if isinstance(args, str):
+          await self.session.log(f"{self.name}: {call['name']} failed: {result[:300]}")
+        elif self.guard and call["name"] == "bash":
+          result += await self.script_note(str(args.get("command", "")), result)
         self.messages.append({"role": "tool", "tool_call_id": call["id"], "content": result})
       left = self.session.time_left()
       if left is not None:
@@ -1242,7 +1267,7 @@ class Agent:
     self.messages.append({
         "role": "user",
         "content": (
-            "Delivery check: these required deliverables are not on disk yet (missing, empty, or still identical to"
+            "Delivery check: these required deliverables are not on disk yet (missing, empty, header row only, or still identical to"
             f" the file that was there at the start): {', '.join(missing[:8])}. Content in a reply is not delivered;"
             " only files at these exact paths are graded. Write each one now with write_file or a script (run the"
             " script, and if the deliverable is itself a script, write it to that path), check that the file exists,"
@@ -1250,6 +1275,28 @@ class Agent:
         ),
     })
     return True
+
+  async def script_note(self, command: str, result: str) -> str:
+    """'guard', after a bash call that ran Python: point out a run of failures, and tables left with only a header."""
+    if "python" not in command:
+      return ""
+    if "Traceback (most recent call last)" in result or "SyntaxError:" in result:
+      self.script_fails += 1
+      if self.script_fails < SCRIPT_FAILS or self.script_fails % SCRIPT_FAILS:
+        return ""
+      await metric(self.session, phase="guard_script", fails=self.script_fails, calls=self.calls)
+      return (f"\n\n[{self.script_fails} script runs in a row ended in a Python error. Do not rewrite the whole file:"
+              " fix the reported line with edit_file. Before calling a library function again, read its signature and an"
+              " example (python3 -c \"import inspect, pkg; print(inspect.signature(pkg.func)); help(pkg.func)\") and"
+              " try that one call alone. Get a first valid output from the parts that work, then add the rest.]")
+    self.script_fails = 0
+    hollow = [p for p in await self.ws.hollow_targets() if p not in self.hollow_seen]
+    if not hollow:
+      return ""
+    self.hollow_seen.update(hollow)
+    await metric(self.session, phase="guard_hollow", files=len(hollow), calls=self.calls)
+    return (f"\n\n[These deliverables now hold only a header row, no data: {', '.join(hollow[:8])}. The script ran but"
+            " produced nothing: print the number of rows at each step, find where they are lost, and fix it.]")
 
   async def guard_check(self) -> None:
     """'guard': at fixed shares of the step, the required deliverables must exist, or the worker is told to write them."""
@@ -1268,7 +1315,7 @@ class Agent:
     hint = await self.ws.misplaced_note(missing)
     if first:
       note = (f"\n\n[Checkpoint: about {frac:.0%} of this step's budget is used and these required deliverables do not"
-              f" exist yet (or are unchanged from the starting file): {listed}. Stop exploring. In your next tool calls write a complete first version of each at"
+              f" exist yet (or hold only a header row, or are unchanged from the starting file): {listed}. Stop exploring. In your next tool calls write a complete first version of each at"
               " its exact path, built by one script from what you already know; where a value is still unknown, use your"
               " best engineering estimate and record it as an assumption (never a placeholder in a numeric cell). Then"
               " refine it." + hint + "]")
@@ -1550,6 +1597,12 @@ class Agent:
 
   async def run_tool(self, name: str, args: dict[str, Any]) -> str:
     await self.session.log(f"{self.name}: {name} {json.dumps(args)[:400]}")
+    result = await self.call_tool(name, args)
+    if result.startswith("error:"):
+      await self.session.log(f"{self.name}: {name} failed (arguments {sorted(args)}): {result[:300]}")
+    return result
+
+  async def call_tool(self, name: str, args: dict[str, Any]) -> str:
     if not self.has_tool(name) and name not in self.ws.mcp:
       return f"error: there is no tool named {name} in this step"
     try:
@@ -1625,7 +1678,18 @@ class Agent:
       return f"{path} is a binary file ({len(data)} bytes); use {hint}, or bash (python3, unzip -l, ...)"
     return data.decode("utf-8", "replace") or "(empty file)"
 
-  async def write_file(self, path: str, content: str, append: bool = False) -> str:
+  async def write_file(self, path: str = "", content: str | None = None, append: bool = False,
+                       **other: Any) -> str:
+    path = path or next((str(other[k]) for k in PATH_ALIASES if other.get(k)), "")
+    if not isinstance(content, str):
+      return "error: write_file needs path and content; nothing was written"
+    if not path:  # keep the text, so a long script is not sent (and billed) again
+      self.unsaved += 1
+      base = posixpath.dirname(self.ws.tools_path) if self.ws.tools_path else "/tmp/.ple"
+      kept = f"{base}/unsaved_{self.name}_{self.unsaved}.txt"
+      await self.session.write_file(kept, content)
+      return (f"error: write_file was called without a path. Your {len(content)} characters are kept in {kept}:"
+              f" do not send them again, move the file with bash (mv {kept} <the path you meant>).")
     size = await self.session.write_file(self.path(path), content, append=bool(append))
     return f"{path} now holds {size} bytes"
 
@@ -1996,6 +2060,7 @@ async def solve(session: taskbridge.Session) -> str:
   if "guard" in PHASES:
     worker.guard_marks = sorted(GUARD_AT)
     worker.guard_stop = GUARD_STOP
+    worker.guard = True
     await ws.fingerprint_targets()
   summary = await worker.run()
   await session.log(f"worker done ({worker.calls} calls)")

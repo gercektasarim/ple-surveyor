@@ -344,6 +344,38 @@ def test_guard_off_unchanged_starter_file_passes_silently():
   assert r["files"]["results.csv"] == "item,load_kN,pressure_psf,ok\n" and "Not delivered:" not in r["final_message"]
 
 
+@pytest.mark.feature("core")
+def test_write_file_without_path_keeps_the_text():
+  r = sim("work", worker="pathless")
+  assert r["files"]["results.csv"].startswith("item,") and "F1,120" in r["files"]["results.csv"]
+  assert any("write_file failed (arguments ['content'])" in line for line in r["logs"])
+
+
+@pytest.mark.feature("guard")
+def test_guard_on_header_only_table_is_pointed_out_and_counts_as_missing():
+  r = sim("work,guard", worker="hollow")
+  assert phases_of(r)["guard_hollow"]["files"] == 1 and r["roles"]["hollow_note"] >= 1
+  assert "F1,120" in r["files"]["results.csv"] and phases_of(r)["guard_end"]["missing"] == 0
+
+
+@pytest.mark.feature("guard")
+def test_guard_off_header_only_table_passes_silently():
+  r = sim("work", worker="hollow")
+  assert "F1,120" not in r["files"]["results.csv"] and "guard_hollow" not in phases_of(r)
+
+
+@pytest.mark.feature("guard")
+def test_guard_on_repeated_script_errors_redirect_once_per_pair():
+  r = sim("work,guard", (("GUARD_STOP", "0"),), worker="crasher")
+  assert phases_of(r)["guard_script"]["fails"] == 2 and r["roles"]["redirected"] == 1
+
+
+@pytest.mark.feature("guard")
+def test_guard_off_repeated_script_errors_get_no_note():
+  r = sim("work", worker="crasher")
+  assert "guard_script" not in phases_of(r) and r["roles"]["redirected"] == 0
+
+
 @pytest.mark.feature("guard")
 def test_guard_on_misplaced_files_are_pointed_out_and_placed():
   r = sim("work,guard", worker="misplacer")

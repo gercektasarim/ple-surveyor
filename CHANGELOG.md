@@ -3,6 +3,15 @@
 Every change that alters behaviour is measured before it becomes a default (analysis/gate.py). Defaults in
 `submission.yaml` change only with an ACCEPT decision recorded in analysis/benchmark_history.md.
 
+## lost writes, header-only tables, script error loops (29 Nov 2026)
+From g6 traces (gemma-4-31b): 27 of 83 worker `write_file` calls never reached a file, a K2r run delivered header-only
+CSVs that `guard` counted as delivered, and data-hall runs failed 25 of 26 Python executions.
+- `write_file` without `path` keeps the text in a scratch file and says how to move it; common other names for `path`
+  are accepted; every failed tool call is now logged (the cause of the lost writes was not in the logs).
+- `guard`: a CSV/TSV deliverable with only a header row counts as missing and is pointed out after the script run.
+- `guard`: two Python errors in a row redirect the worker to a small edit and a signature check.
+- Not yet measured.
+
 ## pack fix and requirement register (28 Nov 2026)
 
 - Fix: the container helper cut every output to 20,000 characters, including the JSON the harness parses. `pack` got

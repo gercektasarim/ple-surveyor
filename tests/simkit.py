@@ -19,6 +19,7 @@ import asyncio
 import collections
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -232,6 +233,32 @@ class Script:
       if self.n["wrote"]:
         return "Summary: wrote output/results.csv and output/memo.md.", None
       return "All deliverables are complete:\n```csv\nitem,load_kN,pressure_psf,ok\nF1,120,1920,yes\n```", None
+    if WORKER == "pathless":  # sends write_file without a path, then moves the kept text as told
+      if not self.n["pathless"]:
+        self.n["pathless"] += 1
+        return "", ("write_file", {"content": GOOD_CSV.replace("\\n", "\n")})
+      kept = re.search(r"kept in (\S+?):", last)
+      if kept:
+        self.n["wrote"] += 1
+        return "", ("bash", {"command": f"mkdir -p output && mv {kept.group(1)} output/results.csv && printf"
+                                        f" '{MEMO}\\n' > output/memo.md"})
+      return "Summary: wrote the files.", None
+    if WORKER == "hollow":  # its script leaves a table with only the header, until told
+      self.n["hollow_note"] += "only a header row" in last
+      if self.n["hollow_note"] and self.n["wrote"] == 1:
+        self.n["wrote"] += 1
+        return "", ("bash", {"command": f"printf '{GOOD_CSV}' > output/results.csv  # python"})
+      if not self.n["wrote"]:
+        self.n["wrote"] += 1
+        return "", ("bash", {"command": "mkdir -p output && printf 'item,load_kN,pressure_psf,ok\\r\\n' >"
+                                        f" output/results.csv && printf '{MEMO}\\n' > output/memo.md  # python"})
+      return "Summary: wrote output/results.csv and output/memo.md.", None
+    if WORKER == "crasher":  # the same script error again and again
+      self.n["redirected"] += "Python error" in last
+      self.n["runs"] += 1
+      if self.n["runs"] <= 3:
+        return "", ("bash", {"command": f"python3 -c 'import nothing_{self.n['runs']}'"})
+      return "Summary: the script fails.", None
     if WORKER == "explorer":
       if "Checkpoint" in last and not self.n["wrote"]:
         self.n["wrote"] += 1
