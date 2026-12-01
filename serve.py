@@ -200,6 +200,15 @@ GUARD_STOP = int(os.environ.get("GUARD_STOP", "1"))
 SCRIPT_FAILS = 2
 # argument names some models use for write_file's path
 PATH_ALIASES = ("file_path", "filepath", "filename", "file_name", "file", "target_file")
+# 'autopath': text sent to write_file without a path goes to the one missing deliverable of its kind, and a script
+# with no such deliverable becomes a build script in the task folder
+SCRIPT_RE = re.compile(r"\s*(#!|import \w|from [\w.]+ import |def \w|class \w)")
+TEXT_KINDS = {"python": (".py",), "table": (".csv", ".tsv"), "text": (".md", ".txt", ".json", ".yaml", ".yml", ".html")}
+OUTPUT_DIRS = ("output", "outputs", "deliverables", "submission", "results")
+# 'autopack': from this share of the worker's step, and at the end, a missing zip deliverable is packed by the harness
+# from the files written in its folder during the run (at most this many)
+AUTOPACK_AT = engine.env_float("AUTOPACK_AT", 0.85)
+AUTOPACK_FILES = 60
 # 'prescore': estimated grade below this triggers one improvement round; PRESCORE_RESCORE=0 skips the second estimate
 PRESCORE_TARGET = engine.env_float("PRESCORE_TARGET", 0.8)
 PRESCORE_RESCORE = os.environ.get("PRESCORE_RESCORE", "1") != "0"
@@ -737,6 +746,7 @@ class Workspace:
     self.deliverable_paths: list[str] = []
     self.start_prints: dict[str, str] = {}  # guard: deliverable files present before the worker started
     self.start_mark = ""  # guard: a file touched when the worker started (find -newer)
+    self.packed: dict[str, str] = {}  # autopack: zip path -> cksum when the harness packed it
     self.vision = VISION != "off"
     # endpoint quirks learned from 400 responses, shared by every role so each is paid for once
     self.quirks: dict[str, Any] = {}
@@ -1009,6 +1019,57 @@ class Workspace:
     out = await self.session.exec(script, timeout_sec=60)
     return [line.strip() for line in out["output"].splitlines() if line.strip() in paths]
 
+  def task_dir(self) -> str:
+    """The folder the deliverables belong to: the common folder of their paths, above an output folder."""
+    dirs = [posixpath.dirname(p.rstrip("/")) for p in self.targets() if p.startswith("/")]
+    root = self.session.workdir or "/tmp"
+    if not dirs:
+      return root
+    common = posixpath.commonpath(dirs)
+    if posixpath.basename(common).lower() in OUTPUT_DIRS:
+      common = posixpath.dirname(common)
+    return common if common not in ("", "/") else root
+
+  async def pack_zips(self, missing: list[str]) -> list[str]:
+    """'autopack': build each missing .zip deliverable from the files written in its folder during this run."""
+    mark = getattr(self, "start_mark", "")
+    done = []
+    for target in [p for p in missing if p.lower().endswith(".zip")]:
+      folder = posixpath.dirname(target)
+      if not mark or folder in ("", "/") or posixpath.normpath(folder) == posixpath.normpath(self.session.workdir or "/"):
+        continue
+      script = (
+          "import os, sys, zipfile\n"
+          "target, folder, mark, cap = sys.argv[1], sys.argv[2], os.path.getmtime(sys.argv[3]), int(sys.argv[4])\n"
+          "files = []\n"
+          "for d, subs, names in os.walk(folder):\n"
+          "  subs[:] = [s for s in subs if not s.startswith('.')]\n"
+          "  for n in names:\n"
+          "    p = os.path.join(d, n)\n"
+          "    if n.startswith('.') or os.path.abspath(p) == os.path.abspath(target) or n.lower().endswith('.zip'):\n"
+          "      continue\n"
+          "    if os.path.isfile(p) and os.path.getsize(p) > 0 and os.path.getmtime(p) >= mark:\n"
+          "      files.append(p)\n"
+          "if not files or len(files) > cap:\n"
+          "  sys.exit(0)\n"
+          "with zipfile.ZipFile(target, 'w', zipfile.ZIP_DEFLATED) as z:\n"
+          "  for p in sorted(files):\n"
+          "    z.write(p, os.path.relpath(p, folder))\n"
+          "print('PACKED ' + ' '.join(sorted(os.path.relpath(p, folder) for p in files)))\n")
+      cmd = (f"python3 -I -c {shlex.quote(script)} {shlex.quote(target)} {shlex.quote(folder)} {shlex.quote(mark)}"
+             f" {AUTOPACK_FILES}")
+      out = await self.session.exec(cmd, timeout_sec=120)
+      line = next((l for l in out["output"].splitlines() if l.startswith("PACKED ")), "")
+      if line:
+        done.append(f"{target} ({line[7:]})")
+        self.packed.update(await self.prints([target]))
+    return done
+
+  async def stale_packs(self) -> list[str]:
+    """'autopack': zips the harness packed that nobody rebuilt since (they are packed again at the end)."""
+    now = await self.prints(list(self.packed))
+    return [p for p, v in self.packed.items() if now.get(p) == v]
+
   async def prints(self, paths: list[str]) -> dict[str, str]:
     """cksum (checksum and size) of each non-empty regular file among paths."""
     if not paths:
@@ -1144,6 +1205,7 @@ class Agent:
     self.script_fails = 0  # guard: script runs in a row that ended in a Python error
     self.hollow_seen: set[str] = set()  # guard: header-only tables already pointed out
     self.unsaved = 0  # write_file calls without a path, kept in scratch files
+    self.autopacked = False  # 'autopack': the mid-step pack was made
     self.register = False  # set for the worker when 'register' is on and the task asks for one
     self.register_seen: set[str] = set()  # contents already reviewed
     self.left0: float | None = None  # clock at the start of this agent's first run
@@ -1233,6 +1295,8 @@ class Agent:
         )
       if self.guard_marks:
         await self.guard_check()
+      if "autopack" in PHASES and self.name == "worker" and not self.autopacked:
+        await self.autopack_check()
       if self.pending_images:
         self.messages.extend(self.pending_images)
         self.pending_images = []
@@ -1334,6 +1398,21 @@ class Agent:
                    calls=self.calls)
       notes.append(engine.render_register(reg))
     return "".join(notes)
+
+  async def autopack_check(self) -> None:
+    """'autopack': late in the step, pack a missing zip deliverable from what was written, and say so."""
+    frac = self.progress()
+    if frac is None or frac < AUTOPACK_AT:
+      return
+    packed = await self.ws.pack_zips(await self.ws.missing_targets())
+    if not packed:  # tried again after the next tool call: the member files may not exist yet
+      return
+    self.autopacked = True
+    await metric(self.session, phase="autopack", at=round(frac, 2), zips=len(packed), calls=self.calls)
+    self.messages[-1]["content"] += (
+        f"\n\n[The harness packed the missing archive from the files you wrote: {'; '.join(packed)}. Check that its"
+        " members are the files the task asks for, with the required names; rebuild it yourself if not. If you change"
+        " a member file and do not rebuild the archive, the harness packs it again at the end.]")
 
   async def guard_check(self) -> None:
     """'guard': at fixed shares of the step, the required deliverables must exist, or the worker is told to write them."""
@@ -1720,6 +1799,10 @@ class Agent:
     path = path or next((str(other[k]) for k in PATH_ALIASES if other.get(k)), "")
     if not isinstance(content, str):
       return "error: write_file needs path and content; nothing was written"
+    if not path and "autopath" in PHASES:
+      placed = await self.place_pathless(content)
+      if placed:
+        return placed
     if not path:  # keep the text, so a long script is not sent (and billed) again
       self.unsaved += 1
       base = posixpath.dirname(self.ws.tools_path) if self.ws.tools_path else "/tmp/.ple"
@@ -1729,6 +1812,31 @@ class Agent:
               f" do not send them again, move the file with bash (mv {kept} <the path you meant>).")
     size = await self.session.write_file(self.path(path), content, append=bool(append))
     return f"{path} now holds {size} bytes"
+
+  async def place_pathless(self, content: str) -> str:
+    """'autopath': write text sent without a path to the one missing deliverable of its kind; a script with no such
+    deliverable is saved as a build script in the task folder. Returns the tool result, or "" to keep the text."""
+    head = content.lstrip()[:400]
+    if SCRIPT_RE.match(content):
+      kind = "python"
+    elif head.count("\n") >= 1 and "," in head.split("\n", 1)[0] and not head.startswith("#"):
+      kind = "table"
+    else:
+      kind = "text"
+    missing = [p for p in await self.ws.missing_targets() if p.lower().endswith(TEXT_KINDS[kind])]
+    if len(missing) == 1:
+      dest, why = missing[0], "the only missing deliverable of this kind"
+    elif kind == "python":
+      self.unsaved += 1
+      dest, why = posixpath.join(self.ws.task_dir(), f"build_{self.name}_{self.unsaved}.py"), "a build script"
+    else:
+      return ""
+    await self.session.exec(f"mkdir -p {shlex.quote(posixpath.dirname(dest))}", timeout_sec=30)
+    size = await self.session.write_file(dest, content)
+    await metric(self.session, phase="autopath", kind=kind, deliverable=dest in missing, calls=self.calls)
+    run = f" Run it with: python3 {dest}" if kind == "python" else ""
+    return (f"write_file had no path, so the text was written to {dest} ({why}; {size} bytes). Do not send it again;"
+            f" change it with edit_file on that path.{run}")
 
   async def edit_file(self, path: str, old_text: str, new_text: str, replace_all: bool = False) -> str:
     text = (await self.session.read_file(self.path(path))).decode("utf-8")
@@ -2101,6 +2209,7 @@ async def solve(session: taskbridge.Session) -> str:
     worker.guard_marks = sorted(GUARD_AT)
     worker.guard_stop = GUARD_STOP
     worker.guard = True
+  if "guard" in PHASES or "autopack" in PHASES:
     await ws.fingerprint_targets()
   summary = await worker.run()
   await session.log(f"worker done ({worker.calls} calls)")
@@ -2227,6 +2336,11 @@ async def solve(session: taskbridge.Session) -> str:
       summary = f"{summary}\n\n{engine.render_assurance(final, 'Engineering assurance (harness review)')}"
       session.final_message = summary
 
+  if "autopack" in PHASES:  # a zip the model never built is packed from the files it did write
+    packed = await ws.pack_zips(await ws.missing_targets() + await ws.stale_packs())
+    if packed:
+      await session.log("autopack built: " + "; ".join(packed))
+      await metric(session, phase="autopack", at="end", zips=len(packed))
   if "guard" in PHASES:  # never let the answer claim a deliverable that is not there
     missing = await ws.missing_targets()
     moved = await ws.place_misplaced(missing) if missing else []

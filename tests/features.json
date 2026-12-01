@@ -21,5 +21,7 @@
   "guard": true,
   "prescore": true,
   "register": true,
-  "computed": true
+  "computed": true,
+  "autopath": true,
+  "autopack": true
 }

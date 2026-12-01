@@ -77,6 +77,11 @@ MEMO = ("Accept. All footings pass with the governing 3000 psf (Design Criteria 
         " 2400 psf against 3000 psf allowable, so each footing has margin and the design is accepted as submitted.")
 
 
+PY_BUILD = (f"import os\nos.makedirs({OUT!r}, exist_ok=True)\n"
+            f"open(os.path.join({OUT!r}, 'results.csv'), 'w').write({GOOD_CSV.replace(chr(92) + 'n', chr(10))!r})\n"
+            f"open(os.path.join({OUT!r}, 'memo.md'), 'w').write({MEMO!r} + '\\n')\n")
+
+
 def make_workspace() -> str:
   os.makedirs(os.path.join(WORK, "inputs", "archive"), exist_ok=True)
   files = {
@@ -95,6 +100,8 @@ def make_workspace() -> str:
     with open(os.path.join(WORK, rel), "w") as fh:
       fh.write(text)
   extra = f" Also file {OUT}/constraint_register.csv." if WORKER == "registrar" else ""
+  if WORKER == "zipper":
+    extra = f"Package both files as {OUT}/submission.zip. "
   return extra + (f"Check the footing loads in {WORK}/inputs/loads.csv against the governing allowable bearing pressure, then"
           f" write {OUT}/results.csv (columns item,load_kN,pressure_psf,ok) and a memo {OUT}/memo.md that states"
           " accept or reject in its first paragraph. See also Field_Notes_2026.pdf.")
@@ -260,6 +267,22 @@ class Script:
         return "", ("bash", {"command": f"mkdir -p output && mv {kept.group(1)} output/results.csv && printf"
                                         f" '{MEMO}\\n' > output/memo.md"})
       return "Summary: wrote the files.", None
+    if WORKER == "pyless":  # sends its build script to write_file without a path, then runs whatever it is told
+      if not self.n["pathless"]:
+        self.n["pathless"] += 1
+        return "", ("write_file", {"content": PY_BUILD})
+      told = re.search(r"Run it with: python3 (/[\w/.-]+\.py)", last)
+      if told and not self.n["wrote"]:
+        self.n["wrote"] += 1
+        return "", ("bash", {"command": f"python3 {told.group(1)}"})
+      return "Summary: wrote the files.", None
+    if WORKER == "zipper":  # writes the member files but never builds the archive the task asks for
+      if not self.n["wrote"]:
+        self.n["wrote"] += 1
+        return "", ("bash", {"command": f"mkdir -p output && printf '{GOOD_CSV}' > output/results.csv && printf"
+                                        f" '{MEMO}\\n' > output/memo.md"})
+      self.n["pack_note"] += "harness packed" in last
+      return "Summary: output/submission.zip holds results.csv and memo.md.", None
     if WORKER == "hollow":  # its script leaves a table with only the header, until told
       self.n["hollow_note"] += "only a header row" in last
       if self.n["hollow_note"] and self.n["wrote"] == 1:
@@ -374,8 +397,14 @@ async def simulate() -> dict:
   for name in ("results.csv", "memo.md"):
     p = os.path.join(OUT, name)
     files[name] = open(p).read() if os.path.exists(p) else None
+  zpath = os.path.join(OUT, "submission.zip")
+  members = None
+  if os.path.exists(zpath):
+    import zipfile
+    members = zipfile.ZipFile(zpath).namelist()
   return {"summary": summary, "final_message": session.final_message, "metrics": metrics, "roles": dict(script.n),
-          "seen": script.seen, "calls": fake.calls, "files": files, "logs": [l[:3000] for l in session.logs]}
+          "seen": script.seen, "calls": fake.calls, "files": files, "zip_members": members,
+          "logs": [l[:3000] for l in session.logs]}
 
 
 if __name__ == "__main__":

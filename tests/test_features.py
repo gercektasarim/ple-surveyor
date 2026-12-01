@@ -351,6 +351,50 @@ def test_write_file_without_path_keeps_the_text():
   assert any("write_file failed (arguments ['content'])" in line for line in r["logs"])
 
 
+@pytest.mark.feature("autopath")
+def test_autopath_on_table_without_path_goes_to_the_one_missing_table():
+  r = sim("work,autopath", worker="pathless")
+  assert "F1,120" in r["files"]["results.csv"] and phases_of(r)["autopath"]["kind"] == "table"
+  assert phases_of(r)["autopath"]["deliverable"] is True
+  assert not any("write_file failed" in line for line in r["logs"])
+
+
+@pytest.mark.feature("autopath")
+def test_autopath_on_script_without_path_becomes_a_build_script():
+  r = sim("work,autopath", worker="pyless")
+  assert phases_of(r)["autopath"]["kind"] == "python" and phases_of(r)["autopath"]["deliverable"] is False
+  assert "F1,120" in r["files"]["results.csv"] and r["files"]["memo.md"]
+
+
+@pytest.mark.feature("autopath")
+def test_autopath_off_script_without_path_is_kept_aside():
+  r = sim("work", worker="pyless")
+  assert "autopath" not in phases_of(r) and r["files"]["results.csv"] is None
+  assert any("write_file failed" in line for line in r["logs"])
+
+
+@pytest.mark.feature("autopack")
+def test_autopack_on_missing_archive_is_packed_from_the_written_files():
+  r = sim("work,guard,autopack", (("GUARD_STOP", "0"),), worker="zipper")
+  assert phases_of(r)["autopack"]["zips"] == 1 and phases_of(r)["guard_end"]["missing"] == 0
+  assert sorted(r["zip_members"]) == ["memo.md", "results.csv"]
+
+
+@pytest.mark.feature("autopack")
+def test_autopack_on_late_in_the_step_packs_and_tells_the_worker():
+  r = sim("work,guard,autopack", (("GUARD_STOP", "0"), ("TOKEN_BUDGET", "400000"), ("AUTOPACK_AT", "0")),
+          worker="zipper")
+  assert r["roles"]["pack_note"] == 1 and sorted(r["zip_members"]) == ["memo.md", "results.csv"]
+  assert [m["at"] for m in r["metrics"] if m.get("phase") == "autopack"][-1] == "end"  # repacked: nobody rebuilt it
+
+
+@pytest.mark.feature("autopack")
+def test_autopack_off_missing_archive_stays_missing():
+  r = sim("work,guard", (("GUARD_STOP", "0"),), worker="zipper")
+  assert "autopack" not in phases_of(r) and r["zip_members"] is None
+  assert phases_of(r)["guard_end"]["missing"] == 1
+
+
 @pytest.mark.feature("register")
 def test_register_on_reviews_the_delivered_register():
   r = sim("index,work,register", worker="registrar")

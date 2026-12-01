@@ -3,6 +3,15 @@
 Every change that alters behaviour is measured before it becomes a default (analysis/gate.py). Defaults in
 `submission.yaml` change only with an ACCEPT decision recorded in analysis/benchmark_history.md.
 
+## pathless writes and unbuilt archives (1 Dec 2026)
+From g7 traces (gemma-4-31b): every failed worker `write_file` (22 in three runs) was a build script sent without a
+path, usually sent again in full right after; K2n frame ended with no files at all.
+- New switch `autopath`: a pathless text goes to the one missing deliverable of its kind, or a script becomes a build
+  script in the task folder.
+- New switch `autopack`: a missing zip deliverable is packed by the harness from the files written in its folder.
+- `computed` (K2n) was REJECTED by the gate against g7 K2 (frame 0.180 -> 0); it stays off.
+- Not yet measured.
+
 ## register review, computed numbers (29 Nov 2026)
 Ideas taken from public competition notebooks; their reported gains are not verified here.
 - New switch `register` (profile K2g): build note plus a deterministic review of the delivered register.
