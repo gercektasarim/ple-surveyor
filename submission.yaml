@@ -22,3 +22,5 @@ env:
   PHASES: "survey,index,spec,validate,pack,route,steps,plan,work,guard,register,autopath"
   VISION: "auto"
   MAX_FIX_ROUNDS: "2"
+  TOKEN_BUDGET: "1100000"
+  MAX_OUTPUT_TOKENS: "16000"
