@@ -74,7 +74,7 @@ ImportError. Commands: `tree`, `inspect`, `xlsx [--formulas]`, `docx`, `pdf [--p
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `PHASES` | `survey,plan,work,verify,audit` | Which phases run |
+| `PHASES` | `survey,index,spec,validate,pack,route,steps,plan,work,guard,register,autopath` (profile K2gp) | Which phases run |
 | `REASONING_EFFORT` | model's highest | `low`/`medium`/`high`/`max` |
 | `MAX_OUTPUT_TOKENS` | `32000` | Output cap per call |
 | `COMPACT_AT_TOKENS` | `150000` | Prompt size that triggers compaction |

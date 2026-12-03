@@ -146,7 +146,7 @@ DELTA_FIELDS = {
 # ---- phase configuration (ablation switches) -------------------------------
 PHASES = {
     p.strip()
-    for p in os.environ.get("PHASES", "survey,plan,work,verify,audit").split(",")
+    for p in os.environ.get("PHASES", "survey,index,spec,validate,pack,route,steps,plan,work,guard,register,autopath").split(",")
     if p.strip()
 }
 # "auto": offer view_image and drop it if the endpoint refuses image content;

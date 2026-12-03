@@ -1,7 +1,13 @@
 # Changelog
 
 Every change that alters behaviour is measured before it becomes a default (analysis/gate.py). Defaults in
-`submission.yaml` change only with an ACCEPT decision recorded in analysis/benchmark_history.md.
+`submission.yaml` change only with a decision recorded in analysis/benchmark_history.md (a gate ACCEPT, or
+an explicit user decision stating the gate result).
+
+## default profile K2gp (3 Dec 2026)
+- `PHASES` default (submission.yaml and serve.py) is now K2gp: `survey,index,spec,validate,pack,route,steps,plan,work,
+  guard,register,autopath`. User decision on INCONCLUSIVE gate results; see analysis/benchmark_history.md.
+- g8: K2gp 0.049 and K2gz 0.057 vs g7 K2g 0.058, both INCONCLUSIVE; `autopack` never fired and stays off.
 
 ## pathless writes and unbuilt archives (1 Dec 2026)
 From g7 traces (gemma-4-31b): every failed worker `write_file` (22 in three runs) was a build script sent without a
