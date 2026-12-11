@@ -321,6 +321,14 @@ class Script:
         return "", ("bash", {"command": "rm -f output/memo.md && printf 'x' > output/results.csv"})
       self.n["fixed"] += 1
       return "", ("bash", {"command": f"printf '{GOOD_CSV}' > output/results.csv"})
+    if "harness opened your deliverables" in last:
+      self.n["gate_fix"] += 1
+      return "", ("bash", {"command": f"printf '{GOOD_CSV}' > output/results.csv"})
+    if "one improvement pass" in last:
+      self.n["improved"] += 1
+      if WORKER == "impbad" and self.n["improved"] == 1:  # a harmful improvement pass: the memo is deleted
+        return "", ("bash", {"command": "rm -f output/memo.md"})
+      return "Summary: objective unchanged; all constraints hold.", None
     if "pre-delivery estimate" in last:
       self.n["ps_fix"] += 1
       if WORKER == "psbad":  # a harmful improvement round: the memo is deleted

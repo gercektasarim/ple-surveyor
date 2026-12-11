@@ -26,5 +26,8 @@
   "autopack": true,
   "draft": true,
   "pack2": true,
-  "docmap": true
+  "docmap": true,
+  "gate": true,
+  "recheck": true,
+  "improve": true
 }

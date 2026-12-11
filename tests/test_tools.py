@@ -274,3 +274,73 @@ def test_a_line_naming_the_replaced_document_is_not_a_superseded_stamp(ws):
   out = tool("docmap", home=ws["home"])
   line = lambda name: next(l for l in out.splitlines() if name in l)
   assert "NOT IN FORCE" not in line("Wage_Decision.txt") and "NOT IN FORCE" in line("Old_Memo.txt")
+
+
+def load_tools():
+  import importlib.util
+
+  spec = importlib.util.spec_from_file_location("ple_tools_under_test", os.path.join(os.path.dirname(__file__), "..", "ple_tools.py"))
+  mod = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(mod)
+  return mod
+
+
+@pytest.mark.feature("gate")
+def test_check_compares_workbook_with_the_input_template(ws):
+  openpyxl = pytest.importorskip("openpyxl")
+  T = load_tools()
+  tdir = ws["tmp"] / "tpl_in" / "templates"
+  tdir.mkdir(parents=True)
+  t = openpyxl.Workbook()
+  t.active.title = "Items"
+  t["Items"].append(["item_id", "method", "cost"])
+  t.create_sheet("Register").append(["rule", "source", "value"])
+  t.save(tdir / "study_TEMPLATE.xlsx")
+  out = ws["tmp"] / "tpl_out"
+  out.mkdir()
+  d = openpyxl.Workbook()
+  d.active.title = "Items"
+  d["Items"].append(["item_id", "method", "cost"])
+  d["Items"].append(["C01", "Prov", 100])
+  d.create_sheet("Register").append(["rule", "source", "value"])
+  d.save(out / "study.xlsx")
+  (out / "report.md").write_text("# Report\n\nProvisional Version.")
+  with zipfile.ZipFile(out / "submission.zip", "w") as z:
+    z.write(out / "study.xlsx", "study.xlsx")
+    z.write(out / "report.md", "report.md")
+  rep = T.check_paths([str(out / "submission.zip")], [str(ws["tmp"] / "tpl_in")])
+  errors = " | ".join(e for f in rep["files"] for e in f["errors"])
+  assert "left with no data rows: 'Register'" in errors and "B2=Prov" in errors
+  assert "a stub, not a finished document" in errors
+  good = openpyxl.Workbook()
+  good.active.title = "Items"
+  good["Items"].append(["item_id", "method"])
+  good["Items"].append(["C01", "duct bank"])
+  good.create_sheet("Register").append(["rule", "source", "value"])
+  good["Register"].append(["R1", "Spec 3.1", 30])
+  good.save(out / "study.xlsx")
+  rep = T.check_paths([str(out / "study.xlsx")], [str(ws["tmp"] / "tpl_in")])
+  errors = " | ".join(e for f in rep["files"] for e in f["errors"])
+  assert "template columns missing from row 1: cost" in errors and "no data rows" not in errors and "Prov" not in errors
+
+
+@pytest.mark.feature("index")
+def test_index_gives_up_on_a_slow_file_and_keeps_the_rest(ws):
+  import time
+
+  T = load_tools()
+  slow = ws["tmp"] / "slowdocs"
+  slow.mkdir()
+  (slow / "a.txt").write_text("allowable bearing pressure 3000 psf")
+  (slow / "b.txt").write_text("wind speed 90 mph")
+  real = T.inspect
+
+  def lazy(path):
+    if path.endswith("a.txt"):
+      time.sleep(60)
+    return real(path)
+
+  T.inspect = lazy
+  t0 = time.time()
+  out = T.build_index([str(slow)], str(ws["tmp"] / "slow_index.json"), seconds=240, per_file=1, grace=1)
+  assert time.time() - t0 < 20 and "indexed 1 documents" in out and "1 failed" in out

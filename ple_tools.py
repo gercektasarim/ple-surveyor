@@ -201,6 +201,15 @@ def docx(path: str) -> str:
 # --------------------------------------------------------------------------- pdf
 
 
+_DEADLINE: list = [None, None]  # [time limit, character limit] for one inspect() call while indexing
+
+
+def out_of_time(chars: int = 0) -> bool:
+  import time
+
+  return bool((_DEADLINE[0] and time.time() > _DEADLINE[0]) or (_DEADLINE[1] and chars > _DEADLINE[1]))
+
+
 def pdf(path: str, pages: str | None = None) -> str:
   first, last = 1, 10**9
   if pages:
@@ -217,9 +226,12 @@ def pdf(path: str, pages: str | None = None) -> str:
       for i, page in enumerate(doc.pages, 1):
         if i < first or i > last:
           continue
+        if out_of_time(sum(len(x) for x in parts[-400:]) if _DEADLINE[1] else 0):
+          parts.append(f"(stopped before page {i} of {n})")
+          break
         parts.append(f"## page {i}")
         parts.append(page.extract_text() or "(no text layer)")
-        for t in page.extract_tables() or []:
+        for t in ([] if out_of_time() else page.extract_tables() or []):
           parts.append("## table")
           parts.extend("\t".join("" if c is None else str(c) for c in row) for row in t)
     return "\n".join(parts)
@@ -559,7 +571,36 @@ def chunk_text(text: str) -> list[tuple[str, str]]:
   return out
 
 
-def build_index(roots: list[str], out_path: str = INDEX_PATH, seconds: float = 240) -> str:
+class alarm:
+  """Raises TimeoutError in the block after `seconds` (main thread on POSIX; elsewhere it does nothing)."""
+
+  def __init__(self, seconds: int):
+    self.seconds, self.old = max(1, int(seconds)), None
+
+  def __enter__(self):
+    import signal
+
+    def fire(*_):
+      raise TimeoutError("time limit")
+
+    try:
+      self.old = signal.signal(signal.SIGALRM, fire)
+      signal.alarm(self.seconds)
+    except (ValueError, AttributeError):
+      self.old = None
+    return self
+
+  def __exit__(self, *exc):
+    import signal
+
+    if self.old is not None:
+      signal.alarm(0)
+      signal.signal(signal.SIGALRM, self.old)
+    return False
+
+
+def build_index(roots: list[str], out_path: str = INDEX_PATH, seconds: float = 240, per_file: float = 40,
+                grace: int = 20) -> str:
   import hashlib
   import time
 
@@ -586,11 +627,16 @@ def build_index(roots: list[str], out_path: str = INDEX_PATH, seconds: float = 2
         if time.time() - t0 > seconds:
           skipped += 1
           continue
+        _DEADLINE[0] = time.time() + max(1.0, min(per_file, seconds - (time.time() - t0)))
+        _DEADLINE[1] = 300_000
         try:
-          text = inspect(p)[:300_000]
+          with alarm(int(_DEADLINE[0] - time.time()) + grace):
+            text = inspect(p)[:300_000]
         except Exception as exc:  # pylint: disable=broad-except
           failed.append(f"{p}: {type(exc).__name__}")
           continue
+        finally:
+          _DEADLINE[0] = _DEADLINE[1] = None
         with open(p, "rb") as fh:
           sha = hashlib.sha1(fh.read()).hexdigest()
         if sha in seen_sha:  # the same bytes at another path: one document, two locations
@@ -887,7 +933,9 @@ def context_check(instruction_path: str = "", terms_path: str = "", exclude_path
 # --------------------------------------------------------------------------- P5 deliverable checks
 
 PLACEHOLDER_RE = re.compile(r"\b(TBD|TBC|TODO|FIXME|XXX+)\b|lorem ipsum|\[\s*insert|<\s*insert|\?\?\?|placeholder|"
-                            r"to be determined|to be confirmed|\[\s*(?:value|name|date|number)\s*\]", re.I)
+                            r"to be determined|to be confirmed|to be completed|\bprovisional\b|\bdummy (?:value|data|row)|"
+                            r"\[\s*(?:value|name|date|number)\s*\]", re.I)
+STUB_CELL_RE = re.compile(r"^(prov\.?|tbd|tba|\?+|\.\.\.)$", re.I)
 PRODUCT_TYPES = ("IFCWALL", "IFCWALLSTANDARDCASE", "IFCSLAB", "IFCCOLUMN", "IFCBEAM", "IFCMEMBER", "IFCPLATE",
                  "IFCFOOTING", "IFCPILE", "IFCROOF", "IFCSTAIR", "IFCRAMP", "IFCRAILING", "IFCCOVERING", "IFCDOOR",
                  "IFCWINDOW", "IFCBUILDINGELEMENTPROXY", "IFCSPACE", "IFCFLOWSEGMENT", "IFCFLOWFITTING",
@@ -1027,7 +1075,7 @@ def check_xlsx(path: str, r: dict) -> None:
       root = ET.fromstring(z.read(target))
       cols = collections.defaultdict(lambda: {"num": 0, "text": []})
       cells = errs = nocache = formulas = 0
-      ph = []
+      ph, rows_used, header = [], set(), {}
       for c in root.iter(ns + "c"):
         ref, t = c.get("r", ""), c.get("t")
         f, v = c.find(ns + "f"), c.find(ns + "v")
@@ -1051,14 +1099,22 @@ def check_xlsx(path: str, r: dict) -> None:
           cols[col]["num"] += 1
         elif isinstance(val, str) and val.strip():
           cols[col]["text"].append((ref, val.strip()))
-          if PLACEHOLDER_RE.search(val):
+          if PLACEHOLDER_RE.search(val) or (STUB_CELL_RE.match(val.strip()) and not ref.rstrip("0123456789") + "1" == ref):
             ph.append(f"{ref}={val.strip()[:30]}")
+        m_row = re.search(r"\d+$", ref)
+        if m_row:
+          rows_used.add(int(m_row.group(0)))
+          if m_row.group(0) == "1" and val not in (None, ""):
+            header[col] = str(val).strip()
       sname = sh.get("name")
       total_f += formulas
       total_nocache += nocache
       r["info"].append(f"sheet {sname!r}: {cells} filled cells, {formulas} formulas")
+      r.setdefault("sheets", {})[sname] = {"rows": len(rows_used - {1}), "header": [header[c] for c in sorted(header, key=lambda c: (len(c), c))]}
       if cells == 0:
         r["warnings"].append(f"sheet {sname!r} is empty")
+      elif rows_used == {1} and len(header) >= 2:
+        r["warnings"].append(f"sheet {sname!r} has a header row and no data rows")
       if errs:
         r["errors"].append(f"sheet {sname!r}: {errs} cells hold Excel errors (#REF!, #DIV/0!, #VALUE!, ...)")
       if ph:
@@ -1134,8 +1190,13 @@ def check_text(path: str, r: dict, data: bytes) -> None:
   ph = sorted({m.group(0) for m in PLACEHOLDER_RE.finditer(text)})
   if ph:
     r["errors" if ext in (".csv", ".tsv", ".json") else "warnings"].append(f"placeholder text: {', '.join(ph[:8])}")
-  if ext in (".md", ".txt") and len(text.split()) < 30:
-    r["warnings"].append(f"almost no text ({len(text.split())} words)")
+  words = len(text.split())
+  if ext in (".md", ".txt") and words < 30:
+    r["errors"].append(f"almost no text ({words} words): a stub, not a finished document")
+  elif ext == ".md" and words < 120:
+    r["warnings"].append(f"only {words} words")
+  if ext in (".md", ".txt") and ph and words < 400 and any("provisional" in x.lower() for x in ph):
+    r["errors"].append("the text calls itself provisional")
 
 
 def check_file(path: str, r: dict) -> None:
@@ -1217,11 +1278,81 @@ def input_hashes(roots: list[str], skip: str) -> dict:
   return {"by_size": by_size, "digest": digest}
 
 
+def template_sheets(roots: list[str], skip: list[str]) -> list[dict]:
+  """Workbooks among the inputs, as {'path', 'sheets': {name: {'rows', 'header'}}} (at most 40, 20 MB each)."""
+  out = []
+  skip_real = [os.path.realpath(x) for x in skip]
+  for root in roots:
+    for dirpath, dirnames, filenames in os.walk(root):
+      dirnames[:] = [d for d in dirnames if d not in NOISE_DIRS]
+      for f in sorted(filenames):
+        p = os.path.join(dirpath, f)
+        real = os.path.realpath(p)
+        if not f.lower().endswith((".xlsx", ".xlsm")) or any(real == x or real.startswith(x + os.sep) for x in skip_real):
+          continue
+        try:
+          if os.path.getsize(p) > 20_000_000 or len(out) >= 40:
+            continue
+          r = {"errors": [], "warnings": [], "info": []}
+          check_xlsx(p, r)
+          out.append({"path": p, "sheets": r.get("sheets", {})})
+        except Exception:  # pylint: disable=broad-except
+          continue
+  return out
+
+
+def against_template(r: dict, templates: list[dict]) -> None:
+  """Compares a delivered workbook with the input workbook it was built from: a file named *template* that shares
+  most sheet names, or any input with exactly the same sheets and no more data rows than the deliverable."""
+  mine = r.get("sheets") or {}
+  best, score = None, 0.0
+  for t in templates:
+    names = set(t["sheets"])
+    if not names:
+      continue
+    share = len(names & set(mine)) / len(names)
+    named = "template" in os.path.basename(t["path"]).lower()
+    if (named and share >= 0.5) or (share == 1.0 and len(names) >= 2 and names == set(mine)
+                                    and sum(x["rows"] for x in t["sheets"].values()) <= 3 * len(names)):
+      if share + (0.5 if named else 0) > score:
+        best, score = t, share + (0.5 if named else 0)
+  if best is None:
+    return
+  name = os.path.basename(best["path"])
+  r["info"].append(f"compared with the template {name}")
+  missing = [s for s in best["sheets"] if s not in mine]
+  if missing:
+    r["errors"].append(f"sheets of the template {name} are missing: {', '.join(repr(x) for x in missing[:12])}")
+  empty = []
+  for sname, t in best["sheets"].items():
+    if sname not in mine:
+      continue
+    want, have = [h.lower() for h in t["header"]], [h.lower() for h in mine[sname]["header"]]
+    lost = [h for h in t["header"] if h.lower() not in have]
+    if want and lost:
+      r["errors"].append(f"sheet {sname!r}: template columns missing from row 1: {', '.join(lost[:10])}")
+    elif want and have[:len(want)] != want:
+      r["warnings"].append(f"sheet {sname!r}: the template's column order was changed")
+    if mine[sname]["rows"] == 0 and want:
+      empty.append(sname)
+  if empty:
+    r["errors"].append(f"template sheets left with no data rows: {', '.join(repr(x) for x in empty[:12])}. Fill each"
+                       " one with the task's records; if a sheet truly has none, say why in the report")
+
+
 def check_paths(paths: list[str], roots: list[str]) -> dict:
   import shutil
   import tempfile
 
   results = []
+  templates: list = []
+  loaded = [False]
+
+  def get_templates():
+    if not loaded[0]:
+      loaded[0] = True
+      templates.extend(template_sheets(roots, paths) if roots else [])
+    return templates
 
   def one(path, label, inputs, skip):
     r = {"path": label, "errors": [], "warnings": [], "info": []}
@@ -1239,6 +1370,8 @@ def check_paths(paths: list[str], roots: list[str]) -> dict:
         one(f, f, inputs, skip)
       return
     check_file(path, r)
+    if r.get("sheets"):
+      against_template(r, get_templates())
     if path.endswith(".py") and "!" not in label and not r["errors"]:
       import_check(path, r)
       if not r["errors"] and RUN_PY and is_generator(path):

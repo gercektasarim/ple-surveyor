@@ -7,6 +7,14 @@ an explicit user decision stating the gate result).
 ## context selection, second version (11 Dec 2026, not a default)
 - Finding (run m1 and an offline replay on four dev workspaces): 35-64% of the context pack was the workspace copy
   of the task text, which the worker already holds; the worker never called `search_docs`.
+- New switches `gate`, `recheck`, `improve` (all off by default), profile K2ga = K2gc + `reqs,gate,verify,checks,recheck,snapshot,improve`.
+  From the grader output of run e1 (three tasks, gemma, 4M): one task delivered its provisional draft (placeholder
+  rows, seven empty template sheets, a six-word report), one an IFC model with 579 schema violations, one failed
+  seven hard constraint families by one systematic error each and filed 14 of 60 register rows.
+- File checks: workbook compared with the input template (missing sheets, lost columns, sheets with no data rows),
+  `provisional` and stub cells count as placeholders, a text deliverable under 30 words is an error.
+- Fix: the index gives each file at most 40 s (PDF page loop stops at the limit); before, one large PDF used the
+  whole time limit and the task ran without index, context pack and document map.
 - New switches `pack2` and `docmap` (both off by default), profile K2gc = K2gd + `pack2` + `docmap`. Offline, same
   specification, old vs new pack: task text 35-64% -> 0%, documents in the pack 7-11 -> 9-17, 14-17 new passages.
 - Fix (all profiles): a first-page line that names the document being replaced ("Superseded decision number: X")

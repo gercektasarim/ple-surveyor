@@ -153,6 +153,36 @@ PHASES = {
 # "off": never offer it
 VISION = os.environ.get("VISION", "auto").lower()
 MAX_FIX_ROUNDS = int(os.environ.get("MAX_FIX_ROUNDS", "2"))
+GATE_ROUNDS = int(os.environ.get("GATE_ROUNDS", "2"))  # with `gate`: times the file checks send the worker back
+
+RECHECK_NOTE = """
+
+Recompute, do not read. For every number the deliverables declare (loads, capacities, heights, lengths, areas, \
+volumes, durations, dates, costs, counts), recompute it with code from the governing input values and compare; a \
+declared value that differs from yours by more than rounding is a gap, reported with both values. A value ten or a \
+thousand times the physical size of the thing it describes is a unit error. For every hard constraint, find its limit \
+in the governing document (clause or table), compute the delivered value for every item it applies to, not a sample, \
+and report each item that fails with the limit and the value. When the selected component is taken from a catalogue \
+or schedule, check its rated range against the demand of the item it serves. When the task asks for a register or \
+list of requirements, compare it with the project documents and name the requirements it leaves out."""
+
+GATE_PROMPT = """The harness opened your deliverables. They are not finished:
+{errors}{warnings}
+
+These are facts about the files, not opinions. Finish the work: every required sheet, table and section filled with \
+values derived from the project documents, no provisional or placeholder content, files valid in their format. Fix \
+each point in the files, re-open them to confirm, then reply with your updated summary."""
+
+IMPROVE_PROMPT = """The deliverables pass the file checks. The grade also rewards how good the solution is on the \
+task's objective (for example cost, duration, length, quantity), but only for items where every hard constraint \
+holds. Use the remaining budget for one improvement pass:
+1. State the objective the task optimises and your current value for each item.
+2. With code, re-check every hard constraint for every item. Fix any that fails first; that matters more than the \
+objective.
+3. Name the two or three choices that drive the objective most and test better ones with code.
+4. Keep a change only if the objective improves and every hard constraint still holds; then rewrite the affected \
+files so that all deliverables agree with each other.
+Reply with your updated summary, giving the objective before and after."""
 PLAN_SHARE = float(os.environ.get("PLAN_SHARE", "0.08"))  # planner's share of the clock
 CHECK_SHARE = float(os.environ.get("CHECK_SHARE", "0.22"))  # time left when the worker stops
 # 'register': the task asks for a requirement register when its text matches this; at most this many reviews are sent
@@ -2278,8 +2308,25 @@ async def solve(session: taskbridge.Session) -> str:
   await session.log(f"worker done ({worker.calls} calls)")
   await metric(session, phase="work", calls=worker.calls, tokens=worker.used)
 
+  # ---- delivery gate: the worker's "done" is accepted only when the deterministic file checks find no error
+  if "gate" in PHASES:
+    for g in range(1, GATE_ROUNDS + 1):
+      if not time_for(finish_margin, token_margin):
+        break
+      gate = await ws.check()
+      await metric(session, phase=f"gate{g}", errors=gate["n_errors"], warnings=gate["n_warnings"])
+      if not gate["errors"]:
+        break
+      await session.log(f"gate {g}: " + "; ".join(gate["errors"][:8])[:1500])
+      worker.until, worker.tokens_until = finish_margin, token_margin
+      worker.messages.append({"role": "user", "content": GATE_PROMPT.format(
+          errors="\n".join(f"- {e}" for e in gate["errors"][:20]),
+          warnings=("\nAlso check:\n" + "\n".join(f"- {w}" for w in gate["warnings"][:8])) if gate["warnings"] else "")})
+      summary = await worker.run() or summary
+
   # ---- verification (P5: deterministic checks + per-criterion evidence), with rollback (P4)
   rounds = 0
+  recheck = (RECHECK_NOTE + (f"\n\n{reqs_note}" if reqs_note else "")) if "recheck" in PHASES else ""
   if "verify" in PHASES:
     for rounds in range(1, rounds_max + 1):
       if not time_for(left_at(CHECK_SHARE / 2), tokens_at(CHECK_SHARE / 2)):
@@ -2288,10 +2335,11 @@ async def solve(session: taskbridge.Session) -> str:
       if check is not None:
         review = (f"## Task\n{session.instruction}\n\n{spec_text}\n\n## Plan\n{plan_text or '(none)'}\n\n"
                   f"## The engineer's summary\n{summary}\n\n## Deterministic file checks (by the harness)\n{check['text']}")
-        system = VERIFIER_CRITERIA_HEAD.format(**fmt) + engine.CRITERIA_NOTE
+        system = VERIFIER_CRITERIA_HEAD.format(**fmt) + recheck + engine.CRITERIA_NOTE
       else:
         review = f"## Task\n{session.instruction}\n\n## Plan\n{plan or '(none)'}\n\n## The engineer's summary\n{summary}"
-        system = VERIFIER_SYSTEM.format(**fmt)
+        head, sep, tail = VERIFIER_SYSTEM.format(**fmt).partition("\n\nIf everything holds")
+        system = head + recheck + sep + tail
       verifier = Agent(
           ws, system, review, role_tools(ws, write=False), left_at(CHECK_SHARE / 2), name=f"verifier{rounds}",
           tokens_until=tokens_at(CHECK_SHARE / 2),
@@ -2371,6 +2419,25 @@ async def solve(session: taskbridge.Session) -> str:
       })
       summary = await worker.run() or summary
     await metric(session, phase="audit", gaps=gaps.count("\n") + 1 if gaps else 0)
+
+  # ---- improvement pass on the objective, kept only if the file checks do not get worse
+  if "improve" in PHASES and time_for(finish_margin, token_margin) and (
+      not TOKEN_BUDGET or (ws.tokens_left() or 0) > max(2 * token_margin, TOKEN_BUDGET // 5)):
+    before = await ws.check()
+    if not before["errors"]:
+      await ws.snapshot("save", "improve")
+      summary_before = summary
+      worker.until, worker.tokens_until = finish_margin, max(token_margin, (ws.tokens_left() or 0) - TOKEN_BUDGET // 4)
+      worker.messages.append({"role": "user", "content": IMPROVE_PROMPT})
+      summary = await worker.run() or summary
+      after = await ws.check()
+      rolled = after["n_errors"] > 0 or bool(set(after["missing"]) - set(before["missing"]))
+      if rolled:
+        await ws.snapshot("restore", "improve")
+        summary = summary_before
+      await metric(session, phase="improve", errors_after=after["n_errors"], rolled_back=rolled)
+    else:
+      await metric(session, phase="improve", skipped="file check errors", errors=before["n_errors"])
 
   # ---- pre-score: estimate the grade with the competition's formula; one improvement round below the target
   if "prescore" in PHASES and time_for(finish_margin, token_margin):

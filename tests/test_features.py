@@ -583,3 +583,55 @@ def test_reqs_off_no_extraction():
 def test_reqs_cost_does_not_take_the_planners_share():
   r = sim("index,spec,reqs,plan,work", (("TOKEN_BUDGET", "1100000"), ("SIM_REQS_TOKENS", "150000")))
   assert phases_of(r)["reqs"]["tokens"] >= 150000 and r["roles"].get("planner", 0) >= 1
+
+
+# ---------------------------------------------------------------- delivery gate, recheck, improve
+
+@pytest.mark.feature("gate")
+def test_gate_on_placeholder_sent_back_and_fixed():
+  r = sim("work,gate")
+  ph = phases_of(r)
+  assert ph["gate1"]["errors"] >= 1 and ph["gate2"]["errors"] == 0
+  assert r["roles"].get("gate_fix") == 1 and "TBD" not in r["files"]["results.csv"]
+  assert "verifier" not in r["roles"]
+
+
+@pytest.mark.feature("gate")
+def test_gate_off_placeholder_stays():
+  r = plain()
+  assert "gate1" not in phases_of(r) and "TBD" in r["files"]["results.csv"]
+
+
+@pytest.mark.feature("recheck")
+def test_recheck_on_verifier_told_to_recompute():
+  for phases in ("work,verify,recheck", "work,verify,checks,recheck"):
+    system = sim(phases)["seen"]["verifier"]["system"]
+    assert "Recompute, do not read" in system and ("PASS" in system or '"criteria"' in system)
+
+
+@pytest.mark.feature("recheck")
+def test_recheck_off_verifier_prompt_unchanged():
+  assert "Recompute, do not read" not in sim("work,verify")["seen"]["verifier"]["system"]
+
+
+@pytest.mark.feature("improve")
+def test_improve_on_runs_after_clean_checks():
+  r = sim("work,gate,improve")
+  assert phases_of(r)["improve"]["rolled_back"] is False and r["roles"].get("improved") == 1
+
+
+@pytest.mark.feature("improve")
+def test_improve_harmful_pass_is_rolled_back():
+  r = sim("work,gate,improve", worker="impbad")
+  assert phases_of(r)["improve"]["rolled_back"] is True and r["files"]["memo.md"]
+
+
+@pytest.mark.feature("improve")
+def test_improve_skipped_while_file_checks_fail():
+  r = sim("work,improve")
+  assert phases_of(r)["improve"].get("skipped") and "improved" not in r["roles"]
+
+
+@pytest.mark.feature("improve")
+def test_improve_off():
+  assert "improve" not in phases_of(sim("work,gate"))
