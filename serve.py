@@ -196,6 +196,9 @@ PLAN_MIN_SEC = 300  # ... and the planner (only matters on short clocks; on 6 h 
 GUARD_AT = [float(x) for x in os.environ.get("GUARD_AT", "0.35,0.6,0.85").split(",") if x.strip()]
 # guard: how often a worker that answers while deliverables are missing is sent back to write them
 GUARD_STOP = int(os.environ.get("GUARD_STOP", "1"))
+# 'draft' (needs 'guard'): from the second checkpoint that still finds a deliverable missing, every tool result is
+# shortened to this many characters until all deliverables exist, so the budget cannot go on reading
+DRAFT_CLIP = int(os.environ.get("DRAFT_CLIP", "1500"))
 # guard: after this many script runs in a row with a Python error (and every such step after) the worker is redirected
 SCRIPT_FAILS = 2
 # argument names some models use for write_file's path
@@ -1206,6 +1209,8 @@ class Agent:
     self.hollow_seen: set[str] = set()  # guard: header-only tables already pointed out
     self.unsaved = 0  # write_file calls without a path, kept in scratch files
     self.autopacked = False  # 'autopack': the mid-step pack was made
+    self.draft = False  # set for the worker when 'draft' is on
+    self.draft_on = False  # 'draft': deliverables were still missing at the second checkpoint; results are shortened
     self.register = False  # set for the worker when 'register' is on and the task asks for one
     self.register_seen: set[str] = set()  # contents already reviewed
     self.left0: float | None = None  # clock at the start of this agent's first run
@@ -1285,6 +1290,8 @@ class Agent:
         if self.register and isinstance(args, dict) and call["name"] in ("bash", "write_file", "edit_file"):
           result += await self.register_review()
         self.messages.append({"role": "tool", "tool_call_id": call["id"], "content": result})
+      if self.draft_on:
+        await self.draft_press(len(reply.calls))
       left = self.session.time_left()
       if left is not None:
         self.messages[-1]["content"] += f"\n[{int(max(0, left - self.until) // 60)} minutes left for this step]"
@@ -1414,6 +1421,24 @@ class Agent:
         " members are the files the task asks for, with the required names; rebuild it yourself if not. If you change"
         " a member file and do not rebuild the archive, the harness packs it again at the end.]")
 
+  async def draft_press(self, n: int) -> None:
+    """'draft': while a deliverable is missing after the second checkpoint, the last n tool results are shortened."""
+    missing = await self.ws.missing_targets()
+    if not missing:
+      self.draft_on = False
+      await metric(self.session, phase="draft_end", calls=self.calls)
+      return
+    note = (f"\n[Output shortened to {DRAFT_CLIP} characters: {', '.join(missing[:4])} must exist before you read"
+            " further. Write a complete first version now with one script, from what you already know; full tool"
+            " output returns as soon as every deliverable exists.]")
+    for m in self.messages[-n:]:
+      if m.get("role") == "tool" and isinstance(m.get("content"), str):
+        text = m["content"]
+        if len(text) > DRAFT_CLIP:
+          half = DRAFT_CLIP // 2
+          text = text[:half] + "\n...\n" + text[-half:]
+        m["content"] = text + note
+
   async def guard_check(self) -> None:
     """'guard': at fixed shares of the step, the required deliverables must exist, or the worker is told to write them."""
     frac = self.progress()
@@ -1427,6 +1452,9 @@ class Agent:
     if not missing:
       self.guard_marks = []  # everything exists: no more checkpoints
       return
+    if self.draft and not first and not self.draft_on:
+      self.draft_on = True
+      await metric(self.session, phase="draft", at=round(frac, 2), missing=len(missing), calls=self.calls)
     listed = ", ".join(missing[:8])
     hint = await self.ws.misplaced_note(missing)
     if first:
@@ -2209,6 +2237,7 @@ async def solve(session: taskbridge.Session) -> str:
     worker.guard_marks = sorted(GUARD_AT)
     worker.guard_stop = GUARD_STOP
     worker.guard = True
+    worker.draft = "draft" in PHASES
   if "guard" in PHASES or "autopack" in PHASES:
     await ws.fingerprint_targets()
   summary = await worker.run()

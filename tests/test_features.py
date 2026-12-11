@@ -310,6 +310,25 @@ def test_guard_on_explorer_writes_after_checkpoint():
   assert phases_of(r)["guard_end"]["missing"] == 0
 
 
+@pytest.mark.feature("draft")
+def test_draft_on_stubborn_writes_once_output_is_shortened():
+  r = sim("work,guard,draft", (("TOKEN_BUDGET", "800000"),), worker="stubborn")
+  assert phases_of(r)["draft"]["missing"] == 2 and "draft_end" in phases_of(r)
+  assert r["files"]["results.csv"] and r["files"]["memo.md"]
+
+
+@pytest.mark.feature("draft")
+def test_draft_off_stubborn_delivers_nothing():
+  r = sim("work,guard", (("TOKEN_BUDGET", "800000"),), worker="stubborn")
+  assert r["files"]["results.csv"] is None and "draft" not in phases_of(r)
+
+
+@pytest.mark.feature("draft")
+def test_draft_never_starts_when_files_exist_at_first_checkpoint():
+  r = sim("work,guard,draft", (("TOKEN_BUDGET", "400000"),), worker="explorer")
+  assert "draft" not in phases_of(r) and r["files"]["results.csv"]
+
+
 @pytest.mark.feature("guard")
 def test_guard_off_explorer_delivers_nothing():
   r = sim("work", (("TOKEN_BUDGET", "400000"),), worker="explorer")

@@ -4,6 +4,13 @@ Every change that alters behaviour is measured before it becomes a default (anal
 `submission.yaml` change only with a decision recorded in analysis/benchmark_history.md (a gate ACCEPT, or
 an explicit user decision stating the gate result).
 
+## forced first version (11 Dec 2026, not a default)
+- New switch `draft` (off by default): after the second `guard` checkpoint with a deliverable still missing, tool
+  results are shortened until every deliverable exists. Reason: on gemini-3.8-flash (run m1) two of six tasks used
+  the whole budget reading, received all three checkpoints and wrote nothing.
+- Profile K2gd = K2gp + `autopack` + `draft`; first measured at TOKEN_BUDGET 4M with COMPACT_AT_TOKENS 40000
+  (a larger budget alone raised the prompt size per call, not the number of calls: 33-49 calls at 2M).
+
 ## default profile K2gp (3 Dec 2026)
 - `PHASES` default (submission.yaml and serve.py) is now K2gp: `survey,index,spec,validate,pack,route,steps,plan,work,
   guard,register,autopath`. User decision on INCONCLUSIVE gate results; see analysis/benchmark_history.md.

@@ -23,5 +23,6 @@
   "register": true,
   "computed": true,
   "autopath": true,
-  "autopack": true
+  "autopack": true,
+  "draft": true
 }

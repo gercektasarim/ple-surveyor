@@ -5,7 +5,7 @@ One configuration per process (serve.py reads its switches at import), so tests 
 
   SIM_PHASES   the PHASES value under test
   SIM_ENV      JSON object of extra harness environment (TOKEN_BUDGET, ROUTE, ROLE_SETTINGS, ...)
-  SIM_WORKER   normal | explorer (reads forever until a checkpoint tells it to write)
+  SIM_WORKER   normal | explorer (reads forever until a checkpoint tells it to write) | stubborn (until output is cut)
   SIM_BADFIX   1: the first fix round deletes a deliverable (to exercise rollback)
 
 The fake workspace has a revision family (Rev1/Rev2), a superseded report, an input the task names but the
@@ -299,6 +299,14 @@ class Script:
       if self.n["runs"] <= 3:
         return "", ("bash", {"command": f"python3 -c 'import nothing_{self.n['runs']}'"})
       return "Summary: the script fails.", None
+    if WORKER == "stubborn":  # ignores every checkpoint; writes only once its tool output is cut short
+      if "Output shortened" in last and not self.n["wrote"]:
+        self.n["wrote"] += 1
+        return "", ("bash", {"command": f"mkdir -p output && printf '{GOOD_CSV}' > output/results.csv && printf"
+                                        f" '{MEMO}\\n' > output/memo.md"})
+      if self.n["wrote"]:
+        return "Summary: wrote output/results.csv and output/memo.md.", None
+      return "", ("bash", {"command": f"cat inputs/*.txt; echo {'x' * 6000}"})
     if WORKER == "explorer":
       if "Checkpoint" in last and not self.n["wrote"]:
         self.n["wrote"] += 1
