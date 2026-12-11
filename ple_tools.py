@@ -27,6 +27,7 @@ Usage (always `python3 /tmp/.ple/ple_tools.py <command> ...`):
   index <dir>... [--seconds N]  build the passage index of every document (BM25), with revision/status per file
   search <query> [--k N] [--path substr] [--json]   ranked passages with source, revision and status
   corpus <outdir> [part_chars] [max_chars]   governing documents cut into parts for requirement extraction (JSON)
+  docmap [--instruction f] [--out f]   one line per indexed document: type, size, revision, status, sections or columns
   context [--instruction f] [--terms f]  revision families, flagged documents, missing named files, value conflicts
   check <path>... [--roots a,b] [--json]  deterministic deliverable checks (opens, placeholders, errors, geometry)
   snapshot save|restore <name> [paths...]  copy deliverables aside and put them back
@@ -493,6 +494,8 @@ def doc_meta(path: str, head: str) -> dict:
       words = re.sub(r"^\[[^\]]*\]\s*", "", line).lower().split()
       if 0 < len(words) <= 6:
         hit = next((w for w in strong if re.search(r"\b" + re.escape(w) + r"\b", " ".join(words))), "")
+        if hit and ":" in line and hit not in line.split(":", 1)[1].lower():
+          hit = ""  # "Superseded decision number: X" names what this document replaces; it is not a stamp
         if hit:
           status = hit
           break
@@ -644,8 +647,100 @@ def load_index(path: str = INDEX_PATH) -> dict:
   return _INDEX_CACHE[path]
 
 
-def search(query: str, k: int = 8, path_filter: str = "", index_path: str = INDEX_PATH) -> list[dict]:
-  """BM25 over passages, plus a phrase bonus and a bonus for every number of the query found verbatim."""
+BAD_STATUS = ("superseded", "void", "withdrawn", "obsolete")
+_SKIP_CACHE: dict = {}
+
+
+def _shingles5(toks: list[str]) -> set:
+  return {" ".join(toks[i:i + 5]) for i in range(max(0, len(toks) - 4))}
+
+
+def doc_flags(instruction_path: str = "", index_path: str = INDEX_PATH) -> dict:
+  """Document number -> 'task' (its text is the task text the model already holds), 'old' (status superseded, void,
+  withdrawn or obsolete) or 'older' (a newer revision of the same document exists). Decided from content and the
+  index metadata only."""
+  key = (instruction_path, index_path)
+  if key in _SKIP_CACHE:
+    return _SKIP_CACHE[key]
+  ix = load_index(index_path)
+  flags: dict = {}
+  task_sh: set = set()
+  if instruction_path and os.path.exists(instruction_path):
+    task_sh = _shingles5(tokens(open(instruction_path, errors="replace").read()))
+  per_doc: dict = collections.defaultdict(list)
+  if task_sh:
+    for ch in ix["chunks"]:
+      per_doc[ch["d"]] += tokens(ch["text"])
+  for d, doc in enumerate(ix["docs"]):
+    if doc.get("status") in BAD_STATUS:
+      flags[d] = "old"
+    elif doc.get("family_size", 1) > 1 and not doc.get("latest", True):
+      flags[d] = "older"
+    if task_sh:
+      sh = _shingles5(per_doc.get(d, []))
+      if len(sh) >= 20 and len(sh & task_sh) / len(sh) >= 0.6:
+        flags[d] = "task"
+  _SKIP_CACHE[key] = flags
+  return flags
+
+
+def docmap(instruction_path: str = "", index_path: str = INDEX_PATH) -> str:
+  """One line per indexed document, documents in force first: what it is and what it holds."""
+  ix = load_index(index_path)
+  flags = doc_flags(instruction_path, index_path)
+  root = os.path.commonpath([d["path"] for d in ix["docs"]]) if len(ix["docs"]) > 1 else ""
+  locs: dict = collections.defaultdict(list)
+  sheets: dict = collections.defaultdict(list)
+  for ch in ix["chunks"]:
+    loc = ch["loc"].strip()
+    if loc and loc not in locs[ch["d"]] and not loc.startswith(("sheet ", "table")):
+      locs[ch["d"]].append(loc)
+    for m in re.finditer(r"^## sheet '([^']*)'(?: dims=(\S+))?", ch["text"], re.M):
+      item = m.group(1) + (f" {m.group(2)}" if m.group(2) else "")
+      if item not in sheets[ch["d"]]:
+        sheets[ch["d"]].append(item)
+  rows = []
+  for d, doc in enumerate(ix["docs"]):
+    path = doc["path"]
+    rel = os.path.relpath(path, root) if root else path
+    size = doc.get("size", 0)
+    meta = [doc["kind"], f"{size / 1024:.0f} KB" if size >= 1024 else f"{size} B"]
+    if doc.get("revision"):
+      meta.append(f"rev {doc['revision']}")
+    if doc.get("status"):
+      meta.append(doc["status"])
+    if doc.get("date"):
+      meta.append(doc["date"])
+    detail = ""
+    if doc["kind"] in ("csv", "tsv"):
+      try:
+        with open(path, errors="replace") as fh:
+          lines = [l for l in fh if l.strip() and not l.lstrip().startswith(("#", '"#'))]
+        sep = "\t" if doc["kind"] == "tsv" else ","
+        cols = [c.strip().strip('"') for c in lines[0].split(sep)] if lines else []
+        detail = f"{max(0, len(lines) - 1)} rows; columns: " + ", ".join(cols[:14]) + (" ..." if len(cols) > 14 else "")
+      except OSError:
+        pass
+    elif sheets.get(d):
+      detail = "sheets: " + "; ".join(sheets[d][:8]) + (" ..." if len(sheets[d]) > 8 else "")
+    elif locs.get(d):
+      detail = "sections: " + "; ".join(l[:50] for l in locs[d][:8]) + (" ..." if len(locs[d]) > 8 else "")
+    flag = {"task": "COPY OF THE TASK TEXT", "old": "NOT IN FORCE", "older": "OLDER VERSION"}.get(flags.get(d, ""), "")
+    order = (1 if flag else 0, 0 if doc["kind"] in ("md", "pdf", "docx", "txt", "eml", "html", "htm") else 1, rel)
+    also = f" (same file also at {', '.join(os.path.relpath(a, root) if root else a for a in doc['also'][:2])})" \
+        if doc.get("also") else ""
+    rows.append((order, f"- {rel} ({', '.join(meta)})" + (f" [{flag}]" if flag else "") + (f": {detail}" if detail else "")
+                 + also))
+  rows.sort()
+  head = f"{len(rows)} documents under {root or '/'}"
+  return head + "\n" + "\n".join(r for _, r in rows)
+
+
+def search(query: str, k: int = 8, path_filter: str = "", index_path: str = INDEX_PATH,
+           skip: dict | None = None) -> list[dict]:
+  """BM25 over passages, plus a phrase bonus and a bonus for every number of the query found verbatim.
+
+  skip: document numbers left out (see doc_flags)."""
   import math
 
   ix = load_index(index_path)
@@ -668,6 +763,8 @@ def search(query: str, k: int = 8, path_filter: str = "", index_path: str = INDE
     ch = ix["chunks"][cid]
     doc = ix["docs"][ch["d"]]
     if path_filter and path_filter.lower() not in doc["path"].lower():
+      continue
+    if skip and ch["d"] in skip:
       continue
     body = " ".join(tokens(ch["text"]))
     if len(q) >= 2 and phrase and phrase in body:
@@ -1530,7 +1627,9 @@ def main(argv: list[str]) -> int:
     elif cmd == "search" and "--queries" in args:  # many queries, one index load: JSON list of hit lists
       k = int(args[args.index("--k") + 1]) if "--k" in args else 5
       queries = [q for q in open(args[args.index("--queries") + 1], errors="replace").read().splitlines() if q.strip()]
-      text = json.dumps([search(q, k=k) for q in queries])
+      skip = doc_flags(args[args.index("--instruction") + 1] if "--instruction" in args else "") \
+          if "--fresh" in args else None  # --fresh: leave out the task text's copy and documents not in force
+      text = json.dumps([search(q, k=k, skip=skip) for q in queries])
     elif cmd == "search":
       k = int(args[args.index("--k") + 1]) if "--k" in args else 8
       flt = args[args.index("--path") + 1] if "--path" in args else ""
@@ -1542,6 +1641,11 @@ def main(argv: list[str]) -> int:
     elif cmd == "corpus":
       limit = JSON_CHARS
       text = corpus(args[0], *[int(a) for a in args[1:3]])
+    elif cmd == "docmap":
+      text = docmap(args[args.index("--instruction") + 1] if "--instruction" in args else "")
+      if "--out" in args:
+        with open(args[args.index("--out") + 1], "w") as fh:
+          fh.write(text + "\n")
     elif cmd == "context":
       opt = lambda flag: args[args.index(flag) + 1] if flag in args else ""
       text = context_check(opt("--instruction"), opt("--terms"), opt("--exclude"))

@@ -235,3 +235,42 @@ def test_register_report_reads_xlsx_inside_a_zip(ws):
     z.write(ws["tmp"] / "r.xlsx", "constraint_register.xlsx")
   reg = json.loads(tool("register", out / "submission.zip", home=ws["home"]))["registers"]
   assert len(reg) == 1 and reg[0]["rows"] == 2 and reg[0]["bad"] == 1 and "999" in reg[0]["findings"][0]
+
+
+@pytest.mark.feature("pack2")
+def test_fresh_search_leaves_out_task_copy_and_documents_not_in_force(ws):
+  task = ("Check the footing loads against the governing allowable bearing pressure and write the results table and a "
+          "memo that states accept or reject in its first paragraph, with every assumption listed at the end. ") * 3
+  (ws["work"] / "task.md").write_text(task)
+  instr = ws["tmp"] / "instruction.md"
+  instr.write_text(task)
+  q = ws["tmp"] / "q.txt"
+  q.write_text("allowable bearing pressure\n")
+  tool("index", ws["work"], home=ws["home"])
+  plain = json.loads(tool("search", "-", "--queries", q, "--k", "8", home=ws["home"]))[0]
+  fresh = json.loads(tool("search", "-", "--queries", q, "--k", "8", "--fresh", "--instruction", instr, home=ws["home"]))[0]
+  names = lambda hits: {os.path.basename(h["path"]) for h in hits}
+  assert {"task.md", "Geotech_SUPERSEDED.txt", "Design_Criteria_Rev1.txt"} <= names(plain)
+  assert names(fresh) == {"Design_Criteria_Rev2.txt"}
+
+
+@pytest.mark.feature("docmap")
+def test_docmap_lists_every_document_with_flags_and_columns(ws):
+  tool("index", ws["work"], home=ws["home"])
+  out = tool("docmap", "--out", ws["tmp"] / "map.md", home=ws["home"])
+  line = lambda name: next(l for l in out.splitlines() if name in l)
+  assert "[NOT IN FORCE]" in line("Geotech_SUPERSEDED.txt") and "[OLDER VERSION]" in line("Rev1.txt")
+  assert "[" not in line("Rev2.txt").split(")", 1)[1]
+  assert "2 rows; columns: item, value" in line("template.csv")
+  assert out.index("Rev2.txt") < out.index("Geotech_SUPERSEDED.txt")  # documents in force first
+  assert (ws["tmp"] / "map.md").read_text().strip() == out.strip()
+
+
+@pytest.mark.feature("index")
+def test_a_line_naming_the_replaced_document_is_not_a_superseded_stamp(ws):
+  (ws["work"] / "inputs" / "Wage_Decision.txt").write_text("General Decision Number: CA2026\n\nSuperseded General Decision Number: CA2025\n\nRates follow.\n")
+  (ws["work"] / "inputs" / "Old_Memo.txt").write_text("Status: SUPERSEDED\n\nAllowable bearing pressure 1500 psf.\n")
+  tool("index", ws["work"], home=ws["home"])
+  out = tool("docmap", home=ws["home"])
+  line = lambda name: next(l for l in out.splitlines() if name in l)
+  assert "NOT IN FORCE" not in line("Wage_Decision.txt") and "NOT IN FORCE" in line("Old_Memo.txt")

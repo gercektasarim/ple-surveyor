@@ -4,6 +4,15 @@ Every change that alters behaviour is measured before it becomes a default (anal
 `submission.yaml` change only with a decision recorded in analysis/benchmark_history.md (a gate ACCEPT, or
 an explicit user decision stating the gate result).
 
+## context selection, second version (11 Dec 2026, not a default)
+- Finding (run m1 and an offline replay on four dev workspaces): 35-64% of the context pack was the workspace copy
+  of the task text, which the worker already holds; the worker never called `search_docs`.
+- New switches `pack2` and `docmap` (both off by default), profile K2gc = K2gd + `pack2` + `docmap`. Offline, same
+  specification, old vs new pack: task text 35-64% -> 0%, documents in the pack 7-11 -> 9-17, 14-17 new passages.
+- Fix (all profiles): a first-page line that names the document being replaced ("Superseded decision number: X")
+  no longer marks the document itself as superseded.
+- Scores not measured yet.
+
 ## forced first version (11 Dec 2026, not a default)
 - New switch `draft` (off by default): after the second `guard` checkpoint with a deliverable still missing, tool
   results are shortened until every deliverable exists. Reason: on gemini-3.8-flash (run m1) two of six tasks used

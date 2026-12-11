@@ -365,15 +365,17 @@ def _shingles(text: str) -> set[str]:
 
 def select_context(items: list[dict[str, Any]], budget_tokens: int, w: dict[str, float] | None = None,
                    dup_threshold: float = 0.7, min_relevance: float = 0.15,
-                   max_noise: float = 0.75) -> list[dict[str, Any]]:
+                   max_noise: float = 0.75, doc_share: float = 0.0) -> list[dict[str, Any]]:
   """Greedy selection under a token budget: best score first, near-duplicates dropped (4-word shingle Jaccard).
 
-  Items below `min_relevance` or above `max_noise` are dropped whatever their other factors.
+  Items below `min_relevance` or above `max_noise` are dropped whatever their other factors. With `doc_share`
+  (0 = off) one document gets at most that share of the budget, so a single long document cannot fill the pack.
   Returned in position-aware order: the best item first, the second best last, the rest in between, so the
   strongest evidence sits where long-context models attend most."""
   w = w or DEFAULT_WEIGHTS
   ranked = sorted(items, key=lambda it: score_item(it, w), reverse=True)
   chosen, used, seen = [], 0, []
+  per_doc: dict[str, int] = {}
   for it in ranked:
     noise = it.get("noise", noise_of(it.get("text", "")))
     if score_item(it, w) <= 0 or float(it.get("relevance", 0)) < min_relevance or noise > max_noise:
@@ -381,12 +383,15 @@ def select_context(items: list[dict[str, Any]], budget_tokens: int, w: dict[str,
     cost = max(1, len(it.get("text", "")) // 4 + 30)
     if used + cost > budget_tokens:
       continue
+    if doc_share and per_doc.get(it.get("path", ""), 0) + cost > doc_share * budget_tokens:
+      continue
     sh = _shingles(it.get("text", ""))
     if any(len(sh & s) / max(1, len(sh | s)) >= dup_threshold for s in seen):
       continue
     chosen.append({**it, "score": round(score_item(it, w), 3)})
     seen.append(sh)
     used += cost
+    per_doc[it.get("path", "")] = per_doc.get(it.get("path", ""), 0) + cost
   if len(chosen) > 2:
     chosen = [chosen[0]] + chosen[2:] + [chosen[1]]
   return chosen
@@ -410,9 +415,53 @@ def render_pack(items: list[dict[str, Any]]) -> str:
   return "\n\n".join(parts)
 
 
-def pack_queries(spec: Spec) -> list[tuple[str, float]]:
-  """(query, importance): hard constraints first, then acceptance criteria, unknowns and key terms."""
+REF_CLAUSE_RE = re.compile(r"\b(?:section|sect\.|clause|cl\.?|paragraph|para\.?|article|art\.|table|figure|fig\.|"
+                           r"appendix|annex|chapter)\s+([A-Z]?\d+(?:\.\d+)*[a-z]?)\b|§\s*(\d+(?:\.\d+)*)", re.I)
+# document and drawing codes: "TWP-09", "EDS-26", "A-301", "UFC 3-520-01", "CFR 1926.703"
+REF_DOC_RE = re.compile(r"\b(?:[A-Z]{2,6}-\d{1,4}|[A-Z]-\d{2,4})(?:[-.]\d{1,4}){0,2}\b"
+                        r"|\b[A-Z]{2,6} \d{1,4}[-.]\d{1,4}(?:[-.]\d{1,4})?\b")
+REF_CUE_RE = re.compile(r"\b(?:see|per|refer to|reference|in accordance with|according to|under|as required by|"
+                        r"complies? with|conform(?:s|ing)? to|defined in|given in|shown on|from)\s+(?:the\s+)?$", re.I)
+REF_STOP = ("utf-", "iso-8859", "http", "sha-", "md-5")
+
+
+def reference_queries(items: list[dict[str, Any]], known: list[str], limit: int = 12) -> list[tuple[str, float]]:
+  """Second-round queries: the clauses and document codes the chosen passages point to ("see clause 7.2",
+  "per EDS-26"), most cited first. A reference already named in a first-round query is left out."""
+  have = " ".join(known).lower()
+  count: dict[str, float] = {}
+  for it in items:
+    text = it.get("text", "")
+    found: dict[str, float] = {}
+    for m in list(REF_CLAUSE_RE.finditer(text)) + list(REF_DOC_RE.finditer(text)):
+      ref = re.sub(r"\s+", " ", m.group(0)).strip()
+      cued = bool(REF_CUE_RE.search(text[max(0, m.start() - 30):m.start()]))  # "see ...", "per ...": a real pointer
+      found[ref] = max(found.get(ref, 0), 2.0 if cued else 1.0)
+    own = os.path.basename(it.get("path", "")).lower()
+    for ref, weight in found.items():
+      low = ref.lower()
+      if low in have or low.replace(" ", "-") in own or low.replace(" ", "_") in own or low.startswith(REF_STOP):
+        continue
+      count[ref] = count.get(ref, 0) + weight
+  ranked = sorted(count.items(), key=lambda kv: (-kv[1], kv[0]))
+  return [(ref, 0.7) for ref, n in ranked[:limit] if n >= 2]  # cited with a cue, or in two passages
+
+
+def pack_queries(spec: Spec, extended: bool = False) -> list[tuple[str, float]]:
+  """(query, importance): hard constraints first, then acceptance criteria, unknowns and key terms.
+
+  extended ('pack2'): one query per deliverable and per member file it must contain comes first (format, template,
+  required content), and up to 48 queries are kept instead of 30."""
   qs: list[tuple[str, float]] = []
+  if extended:
+    for d in spec.deliverables:
+      name = os.path.basename(str(d.get("path", "")))
+      if name and not name.lower().endswith(".zip"):
+        qs.append((f"{name} {d.get('format', '')} required content columns format".strip(), 0.9))
+      if d.get("template"):
+        qs.append((f"{os.path.basename(str(d['template']))} template", 0.9))
+      for member in (d.get("must_contain") or [])[:8]:
+        qs.append((f"{member} required content columns format", 0.9))
   for c in spec.constraints:
     qs.append((f"{c['text']} {c.get('value', '')}".strip(), 1.0 if c.get("hard") else 0.6))
   for a in spec.acceptance:
@@ -427,7 +476,7 @@ def pack_queries(spec: Spec) -> list[tuple[str, float]]:
     if k not in seen:
       seen.add(k)
       out.append((q[:300], imp))
-  return out[:30]
+  return out[:48 if extended else 30]
 
 
 # ---------------------------------------------------------------------------- P3 strategy and plan

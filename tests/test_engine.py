@@ -201,3 +201,42 @@ def test_requirements_are_checked_against_the_text_read():
   rows = engine.merge_requirements(got["rows"] + got["rows"])
   assert len(rows) == 3 and engine.requirements_csv(rows).startswith("document,clause,requirement")
   assert "more rows: read /x.csv" in engine.render_requirements(rows, "/x.csv", 600)
+
+
+@pytest.mark.feature("pack2")
+def test_select_context_caps_one_document():
+  mk = lambda i, path: {"text": f"Requirement {i}: the allowable value for item {i} is {i * 7} units per clause {i}.{i} " * 6,
+                        "relevance": 1.0 - i * 0.01, "importance": 1.0, "path": path}
+  items = [mk(i, "long.pdf") for i in range(8)] + [mk(20 + i, "other.pdf") for i in range(3)]
+  free = engine.select_context(items, budget_tokens=800)
+  capped = engine.select_context(items, budget_tokens=800, doc_share=0.35)
+  assert all(c["path"] == "long.pdf" for c in free)
+  assert any(c["path"] == "other.pdf" for c in capped)
+  assert sum(len(c["text"]) // 4 + 30 for c in capped if c["path"] == "long.pdf") <= 0.35 * 800
+
+
+@pytest.mark.feature("pack2")
+def test_reference_queries_follow_clauses_and_document_codes():
+  items = [{"path": "/w/rules/TWP-09_procedure.md",
+            "text": "Striking follows clause 7.2 and the limits of Table 4. Loads per EDS-26 and UFC 3-520-01."},
+           {"path": "/w/a.md", "text": "See clause 7.2 for reshoring. TWP-09 governs."}]
+  refs = [q for q, _ in engine.reference_queries(items, ["scaffold tie interval Table 4"])]
+  assert refs[0] == "clause 7.2"  # cited twice
+  assert "EDS-26" in refs and "UFC 3-520-01" not in refs  # "per EDS-26" has a cue; a code seen once without one waits
+  assert "TWP-09" not in refs  # the passage's own document
+  assert not any(r.lower() == "table 4" for r in refs)  # already asked in the first round
+  noise = [{"path": "/w/x.dxf", "text": "ENCODING UTF-8. DECK SPAN 4 FT. LINE 14. NOTE 1. JOISTS AT 4 FT. see A-301."}] * 2
+  assert [q for q, _ in engine.reference_queries(noise, [])] == ["A-301"]
+
+
+@pytest.mark.feature("pack2")
+def test_pack_queries_extended_adds_deliverables_first():
+  spec = engine.Spec(deliverables=[{"path": "/w/output/submission.zip", "format": "zip",
+                                    "must_contain": ["schedule.csv", "note.md"], "template": ""},
+                                   {"path": "/w/output/memo.md", "format": "md"}],
+                     constraints=[{"id": "C1", "text": "bearing pressure below allowable", "hard": True}])
+  plain = [q for q, _ in engine.pack_queries(spec)]
+  ext = [q for q, _ in engine.pack_queries(spec, extended=True)]
+  assert plain == ["bearing pressure below allowable"]
+  assert ext[0].startswith("schedule.csv") and any(q.startswith("memo.md") for q in ext)
+  assert not any(q.startswith("submission.zip") for q in ext) and ext[-1] == plain[0]

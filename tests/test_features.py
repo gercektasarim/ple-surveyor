@@ -146,6 +146,39 @@ def test_pack_respects_its_token_size():
   assert phases_of(r)["pack"]["tokens"] <= 160
 
 
+def pack_part(r):
+  return worker_prompt(r).split("## Context pack", 1)[1]
+
+
+@pytest.mark.feature("pack2")
+def test_pack2_on_keeps_only_documents_in_force():
+  r = sim("index,spec,pack,pack2,work")
+  assert "Design_Criteria_Rev2.txt" in pack_part(r)
+  assert "SUPERSEDED" not in pack_part(r) and "Rev1.txt" not in pack_part(r)
+  assert "documents" in phases_of(r)["pack"]
+
+
+@pytest.mark.feature("pack2")
+def test_pack2_off_keeps_the_old_retrieval():
+  r = sim("index,spec,pack,work")
+  assert phases_of(r)["pack"]["refs"] == 0
+  assert "SUPERSEDED" in pack_part(r) or "Rev1.txt" in pack_part(r)
+
+
+@pytest.mark.feature("docmap")
+def test_docmap_on_puts_the_map_in_the_prompt():
+  r = sim("index,spec,docmap,work")
+  assert phases_of(r)["docmap"]["documents"] >= 4
+  prompt = worker_prompt(r)
+  assert "## Document map" in prompt and "[NOT IN FORCE]" in prompt and "columns: item, load_kN" in prompt
+
+
+@pytest.mark.feature("docmap")
+def test_docmap_off_no_map():
+  r = sim("index,spec,work")
+  assert "docmap" not in phases_of(r) and "## Document map" not in worker_prompt(r)
+
+
 # ---------------------------------------------------------------- P3 route, steps, plan
 
 @pytest.mark.feature("route")

@@ -24,5 +24,7 @@
   "computed": true,
   "autopath": true,
   "autopack": true,
-  "draft": true
+  "draft": true,
+  "pack2": true,
+  "docmap": true
 }

@@ -177,6 +177,11 @@ MIN_STEP_TOKENS = 40000  # ... and this many tokens
 ROUTE = os.environ.get("ROUTE", "auto")  # auto | light | standard | deep (with the 'route' phase)
 PACK_TOKENS = int(os.environ.get("PACK_TOKENS", "6000"))  # context pack size (with 'pack')
 SEARCH_BATCH = 6  # queries per helper call (with 'pack'), so the JSON stays parseable
+# 'pack2' (needs 'pack'): the task text's copy and documents not in force are left out of retrieval, deliverables get
+# their own queries, references in the chosen passages are followed once, one document fills at most this share
+PACK_DOC_SHARE = engine.env_float("PACK_DOC_SHARE", 0.35)
+# 'docmap' (needs 'index'): characters of the document map put in the prompt (the whole map is a file in the container)
+DOCMAP_CHARS = int(os.environ.get("DOCMAP_CHARS", "8000"))
 # 'reqs': requirement extraction from the governing documents
 REQS_SHARE = engine.env_float("REQS_SHARE", 0.15)  # most of the token budget the extraction may use
 REQS_PART_CHARS = int(os.environ.get("REQS_PART_CHARS", "20000"))  # document text per extraction call
@@ -903,15 +908,26 @@ class Workspace:
       return "error: the document index is not available; use inspect and bash"
     return await self.run_tools("search", query, "--k", str(k), *(["--path", path] if path else []), timeout=120)
 
-  async def search_many(self, queries: list[str], k: int = 5) -> list[list[dict[str, Any]]]:
+  async def docmap(self) -> str:
     base = posixpath.dirname(self.tools_path or TOOLS_DIR + "/x")
+    await self.session.write_file(f"{base}/instruction.md", self.session.instruction)
+    out = await self.run_tools("docmap", "--instruction", f"{base}/instruction.md", "--out", f"{base}/docmap.md",
+                               "--max", str(DOCMAP_CHARS), timeout=120)
+    return "" if out.startswith(("exit code", "error")) else out
+
+  async def search_many(self, queries: list[str], k: int = 5, fresh: bool = False) -> list[list[dict[str, Any]]]:
+    base = posixpath.dirname(self.tools_path or TOOLS_DIR + "/x")
+    extra = ["--fresh", "--instruction", f"{base}/instruction.md"] if fresh else []
+    if fresh:
+      await self.session.write_file(f"{base}/instruction.md", self.session.instruction)
     lines = [re.sub(r"\s+", " ", q).strip() or "-" for q in queries]
     results: list[list[dict[str, Any]]] = []
     batches = [lines[i:i + SEARCH_BATCH] for i in range(0, len(lines), SEARCH_BATCH)]
     while batches:
       batch = batches.pop(0)
       await self.session.write_file(f"{base}/queries.txt", "\n".join(batch))
-      out = await self.run_tools("search", "-", "--queries", f"{base}/queries.txt", "--k", str(k), timeout=300)
+      out = await self.run_tools("search", "-", "--queries", f"{base}/queries.txt", "--k", str(k), *extra,
+                                 timeout=300)
       try:
         hits = json.loads(out)
         if len(hits) != len(batch):
@@ -2141,17 +2157,34 @@ async def solve(session: taskbridge.Session) -> str:
                  flagged=len(engine.section_items(report, "Documents marked")),
                  missing=len(engine.section_items(report, "Files the task names")),
                  conflicts=len(engine.section_items(report, "Possible conflicts")))
+  docmap_note = ""
+  if "docmap" in PHASES and ws.indexed:
+    text = await ws.docmap()
+    if text:
+      docmap_note = ("## Document map (every indexed document; the whole map is the file "
+                     f"{posixpath.dirname(ws.tools_path)}/docmap.md)\n" + text)
+      await metric(session, phase="docmap", documents=text.count("\n- "), chars=len(text))
   if "pack" in PHASES and ws.indexed and spec:
-    queries = engine.pack_queries(spec)
-    results = await ws.search_many([q for q, _ in queries], 5)
-    items = []
-    for (q, imp), hits in zip(queries, results):
-      for h, rel in zip(hits, engine.log2_norm([h["score"] for h in hits])):
-        items.append({**h, "relevance": rel, "importance": imp, "query": q})
-    chosen = engine.select_context(items, PACK_TOKENS, CONTEXT_WEIGHTS)
+    v2 = "pack2" in PHASES
+    queries = engine.pack_queries(spec, extended=v2)
+
+    async def retrieve(qs: list[tuple[str, float]]) -> list[dict[str, Any]]:
+      found = []
+      for (q, imp), hits in zip(qs, await ws.search_many([q for q, _ in qs], 5, fresh=v2)):
+        for h, rel in zip(hits, engine.log2_norm([h["score"] for h in hits])):
+          found.append({**h, "relevance": rel, "importance": imp, "query": q})
+      return found
+
+    items = await retrieve(queries)
+    share = PACK_DOC_SHARE if v2 else 0.0
+    chosen = engine.select_context(items, PACK_TOKENS, CONTEXT_WEIGHTS, doc_share=share)
+    refs = engine.reference_queries(chosen, [q for q, _ in queries]) if v2 else []
+    if refs:
+      items += await retrieve(refs)
+      chosen = engine.select_context(items, PACK_TOKENS, CONTEXT_WEIGHTS, doc_share=share)
     pack = engine.render_pack(chosen)
     await metric(session, phase="pack", queries=len(queries), candidates=len(items), chosen=len(chosen),
-                 tokens=len(pack) // 4)
+                 tokens=len(pack) // 4, refs=len(refs), documents=len({c.get("path") for c in chosen}))
 
   # ---- requirement register from the governing documents
   reqs_note = ""
@@ -2169,7 +2202,8 @@ async def solve(session: taskbridge.Session) -> str:
   methods = engine.method_notes(spec) if spec and "route" in PHASES else ""
   wants_register = "register" in PHASES and bool(REGISTER_TASK_RE.search(session.instruction))
   register_note = REGISTER_NOTE if wants_register else ""
-  enriched = "\n\n".join(x for x in (task, spec_text, context_note, reqs_note, register_note, methods, pack) if x)
+  enriched = "\n\n".join(x for x in (task, spec_text, context_note, docmap_note, reqs_note, register_note, methods,
+                                     pack) if x)
 
   # ---- planning, with design assurance (gate 1)
   plan = plan_text = design_note = ""
