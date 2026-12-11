@@ -153,7 +153,7 @@ PHASES = {
 # "off": never offer it
 VISION = os.environ.get("VISION", "auto").lower()
 MAX_FIX_ROUNDS = int(os.environ.get("MAX_FIX_ROUNDS", "2"))
-GATE_ROUNDS = int(os.environ.get("GATE_ROUNDS", "2"))  # with `gate`: times the file checks send the worker back
+GATE_ROUNDS = int(os.environ.get("GATE_ROUNDS", "4"))  # with `gate`: times the file checks send the worker back
 
 RECHECK_NOTE = """
 
@@ -166,12 +166,22 @@ and report each item that fails with the limit and the value. When the selected 
 or schedule, check its rated range against the demand of the item it serves. When the task asks for a register or \
 list of requirements, compare it with the project documents and name the requirements it leaves out."""
 
-GATE_PROMPT = """The harness opened your deliverables. They are not finished:
+GATE_PROMPT = """The harness opened your deliverables at the paths the grader reads. They are not finished \
+({n} errors{before}):
 {errors}{warnings}
+{stuck}
+These are facts about the files, not opinions. Work through them in order, one at a time: fix the first, call \
+check_files, confirm it is gone, then take the next. Finish the work rather than hiding the symptom: every required \
+sheet, table and section filled with values derived from the project documents, no provisional or placeholder \
+content, files valid in their format. After changing a file that is packed in an archive, rebuild the archive; \
+after changing a generator script, run it again. Reply with your updated summary only when check_files reports no \
+errors."""
 
-These are facts about the files, not opinions. Finish the work: every required sheet, table and section filled with \
-values derived from the project documents, no provisional or placeholder content, files valid in their format. Fix \
-each point in the files, re-open them to confirm, then reply with your updated summary."""
+GATE_STUCK = """
+The same errors as in the previous check: your changes did not reach the files that are checked. The checked paths \
+are exactly the ones named above (a path with `!` is a member inside that archive). Look at what is at those paths \
+now, with inspect or bash, before changing anything else.
+"""
 
 IMPROVE_PROMPT = """The deliverables pass the file checks. The grade also rewards how good the solution is on the \
 task's objective (for example cost, duration, length, quantity), but only for items where every hard constraint \
@@ -437,6 +447,14 @@ SEARCH_TOOL = tool(
     query={"type": "string"},
     k={"type": "integer", "description": "Number of passages (default 8, at most 15)."},
     path={"type": "string", "description": "Only files whose path contains this text."},
+)
+CHECK_TOOL = tool(
+    "check_files",
+    "Run the harness's file checks on your deliverables at their required paths (inside archives too): they open,"
+    " are valid in their format, hold no placeholders, keep the template's sheets and columns, and a generator"
+    " script runs. Returns the errors and warnings. Call it after you change a deliverable; the work is not"
+    " finished while it reports errors.",
+    [],
 )
 PLAN_STATUS_TOOL = tool(
     "plan_status",
@@ -1815,6 +1833,7 @@ class Agent:
           "view_image": self.view_image,
           "search_docs": self.search_docs,
           "plan_status": self.plan_status,
+          "check_files": self.check_files,
           "ask_researcher": self.ask_researcher,
       }.get(name)
       return clip(await handler(**args)) if handler else f"error: there is no tool named {name}"
@@ -1829,6 +1848,9 @@ class Agent:
   async def search_docs(self, query: str, k: int = 8, path: str = "") -> str:
     k = max(1, min(15, int(k or 8)))
     return await self.ws.search(str(query), k, str(path or ""))
+
+  async def check_files(self) -> str:
+    return (await self.ws.check())["text"]
 
   async def plan_status(self, step_id: str, status: str, note: str = "") -> str:
     for step in self.ws.steps:
@@ -2049,6 +2071,8 @@ def role_tools(ws: Workspace, write: bool, research: bool = False) -> list[dict[
     tools.append(SEARCH_TOOL)
   if write and ws.steps:
     tools.append(PLAN_STATUS_TOOL)
+  if write and ws.tools_path and "gate" in PHASES:
+    tools.append(CHECK_TOOL)
   if research:
     tools.append(RESEARCH_TOOL)
   tools += ws.mcp_functions
@@ -2310,18 +2334,25 @@ async def solve(session: taskbridge.Session) -> str:
 
   # ---- delivery gate: the worker's "done" is accepted only when the deterministic file checks find no error
   if "gate" in PHASES:
+    previous: list[str] | None = None
+    stuck = 0
     for g in range(1, GATE_ROUNDS + 1):
       if not time_for(finish_margin, token_margin):
         break
       gate = await ws.check()
-      await metric(session, phase=f"gate{g}", errors=gate["n_errors"], warnings=gate["n_warnings"])
-      if not gate["errors"]:
+      same = previous is not None and set(gate["errors"]) == set(previous)
+      stuck = stuck + 1 if same else 0
+      await metric(session, phase=f"gate{g}", errors=gate["n_errors"], warnings=gate["n_warnings"], stuck=stuck)
+      if not gate["errors"] or stuck >= 2:
         break
       await session.log(f"gate {g}: " + "; ".join(gate["errors"][:8])[:1500])
       worker.until, worker.tokens_until = finish_margin, token_margin
       worker.messages.append({"role": "user", "content": GATE_PROMPT.format(
-          errors="\n".join(f"- {e}" for e in gate["errors"][:20]),
-          warnings=("\nAlso check:\n" + "\n".join(f"- {w}" for w in gate["warnings"][:8])) if gate["warnings"] else "")})
+          n=gate["n_errors"], before=f", {len(previous)} at the previous check" if previous is not None else "",
+          errors="\n".join(f"{i}. {clip(e, 900)}" for i, e in enumerate(gate["errors"][:12], 1)),
+          warnings=("\nAlso check:\n" + "\n".join(f"- {w}" for w in gate["warnings"][:6])) if gate["warnings"] else "",
+          stuck=GATE_STUCK if same else "")})
+      previous = gate["errors"]
       summary = await worker.run() or summary
 
   # ---- verification (P5: deterministic checks + per-criterion evidence), with rollback (P4)

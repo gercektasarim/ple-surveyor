@@ -321,8 +321,17 @@ class Script:
         return "", ("bash", {"command": "rm -f output/memo.md && printf 'x' > output/results.csv"})
       self.n["fixed"] += 1
       return "", ("bash", {"command": f"printf '{GOOD_CSV}' > output/results.csv"})
+    if self.n["self_check"] == 1 and "ERROR" in last and "errors," in last:  # the result of its own check_files call
+      self.n["self_check"] += 1
+      return "", ("bash", {"command": f"printf '{GOOD_CSV}' > output/results.csv"})
     if "harness opened your deliverables" in last:
       self.n["gate_fix"] += 1
+      self.n["gate_stuck_note"] += "did not reach the files" in last
+      if WORKER == "gatestuck":  # says it fixed the files and changes nothing
+        return "Summary: fixed.", None
+      if "check_files" in names and not self.n["self_check"]:
+        self.n["self_check"] += 1
+        return "", ("check_files", {})
       return "", ("bash", {"command": f"printf '{GOOD_CSV}' > output/results.csv"})
     if "one improvement pass" in last:
       self.n["improved"] += 1

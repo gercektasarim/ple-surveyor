@@ -344,3 +344,25 @@ def test_index_gives_up_on_a_slow_file_and_keeps_the_rest(ws):
   t0 = time.time()
   out = T.build_index([str(slow)], str(ws["tmp"] / "slow_index.json"), seconds=240, per_file=1, grace=1)
   assert time.time() - t0 < 20 and "indexed 1 documents" in out and "1 failed" in out
+
+
+@pytest.mark.feature("gate")
+def test_check_archive_stale_member_hidden_file_and_member_path(ws):
+  import time
+
+  T = load_tools()
+  out = ws["tmp"] / "stale_out"
+  out.mkdir()
+  (out / "results.csv").write_text("item,v\nA,1\n")
+  with zipfile.ZipFile(out / "submission.zip", "w") as z:
+    z.write(out / "results.csv", "results.csv")
+    z.writestr(".keep", "")
+  rep = T.check_paths([str(out / "submission.zip"), str(ws["tmp"] / "results.csv")], [])
+  assert rep["errors"] == 0 and not any(".keep" in f["path"] for f in rep["files"])
+  assert not any(f["path"] == str(ws["tmp"] / "results.csv") for f in rep["files"])
+  later = time.time() + 30
+  (out / "results.csv").write_text("item,v\nA,1\nB,2\n")
+  os.utime(out / "results.csv", (later, later))
+  rep = T.check_paths([str(out / "submission.zip")], [])
+  errors = " | ".join(e for f in rep["files"] for e in f["errors"])
+  assert "older copies: results.csv" in errors and "Rebuild the archive" in errors

@@ -592,14 +592,24 @@ def test_gate_on_placeholder_sent_back_and_fixed():
   r = sim("work,gate")
   ph = phases_of(r)
   assert ph["gate1"]["errors"] >= 1 and ph["gate2"]["errors"] == 0
-  assert r["roles"].get("gate_fix") == 1 and "TBD" not in r["files"]["results.csv"]
-  assert "verifier" not in r["roles"]
+  assert r["roles"].get("gate_fix") == 1 and r["roles"].get("self_check") == 2
+  assert "TBD" not in r["files"]["results.csv"] and "verifier" not in r["roles"]
+  assert "check_files" in r["seen"]["worker"]["tools"]
+
+
+@pytest.mark.feature("gate")
+def test_gate_stops_when_the_worker_changes_nothing():
+  r = sim("work,gate", worker="gatestuck")
+  ph = phases_of(r)
+  assert ph["gate2"]["stuck"] == 1 and ph["gate3"]["stuck"] == 2 and "gate4" not in ph
+  assert r["roles"].get("gate_fix") == 2 and r["roles"].get("gate_stuck_note") == 1
 
 
 @pytest.mark.feature("gate")
 def test_gate_off_placeholder_stays():
   r = plain()
   assert "gate1" not in phases_of(r) and "TBD" in r["files"]["results.csv"]
+  assert "check_files" not in r["seen"]["worker"]["tools"]
 
 
 @pytest.mark.feature("recheck")

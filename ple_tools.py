@@ -1040,17 +1040,37 @@ def schema_errors(f, r: dict) -> None:
     r["info"].append("schema: valid")
     return
   groups: dict = {}
+  sample: dict = {}
   for st in log.statements:
     key = (str(st.get("message", "")).splitlines()[0][:60], str(st.get("attribute") or "")[:60])
     groups[key] = groups.get(key, 0) + 1
+    if key not in sample:
+      lines = [x.strip() for x in str(st.get("message", "")).splitlines() if x.strip().startswith("#")]
+      sample[key] = (lines[0] if lines else str(st.get("instance") or ""))[:140]
   top = sorted(groups.items(), key=lambda kv: -kv[1])[:6]
   hints = []
+  words = " ".join(f"{m} {a}" for (m, a), _ in top)
+  if "is abstract" in words:
+    hints.append("an abstract entity cannot be instantiated: use its concrete subtype (IfcShapeRepresentation for"
+                 " IfcRepresentation, IfcGeometricRepresentationContext for IfcRepresentationContext,"
+                 " IfcRectangleProfileDef or IfcArbitraryClosedProfileDef for IfcProfileDef)")
+  if "SweptArea" in words:
+    hints.append("SweptArea takes a profile, not a curve: IfcRectangleProfileDef(ProfileType='AREA', XDim, YDim) or"
+                 " IfcArbitraryClosedProfileDef(ProfileType='AREA', OuterCurve=<closed IfcPolyline>)")
+  if "not optional" in words:
+    hints.append("fill every mandatory attribute by keyword (f.create_entity('IfcX', Attr=value)); positional"
+                 " arguments shift when one is left out")
+  if "IfcRelDefinesByProperties" in " ".join(sample.values()) or "Representation" in words:
+    hints.append("the ifcopenshell.api functions (root.create_entity, context.add_context, geometry.*,"
+                 " pset.add_pset + pset.edit_pset, spatial.assign_container) write valid entities; prefer them to"
+                 " hand-built ones")
   if any(a.endswith(".GlobalId") for (_, a), _ in top):
     hints.append("GlobalId: use ifcopenshell.api root.create_entity, or pass GlobalId=ifcopenshell.guid.new()")
   if any(a.endswith(".HasProperties") for (_, a), _ in top):
     hints.append("an IfcPropertySet needs at least one property (ifcopenshell.api pset.edit_pset), or omit it")
   r["errors"].append(f"{len(log.statements)} IFC schema violations: "
-                     + "; ".join(f"{n}x {m} {a}" for (m, a), n in top)
+                     + "; ".join(f"{n}x {m} {a}" + (f" (e.g. {sample[(m, a)]})" if sample.get((m, a)) else "")
+                                 for (m, a), n in top)
                      + (". Fix: " + "; ".join(hints) if hints else ""))
 
 
@@ -1340,6 +1360,45 @@ def against_template(r: dict, templates: list[dict]) -> None:
                        " one with the task's records; if a sheet truly has none, say why in the report")
 
 
+def stale_members(zip_path: str, members: list) -> list[str]:
+  """Members of an archive for which a file of the same name, written after the archive and different in size or
+  content, lies next to it (in the archive's folder or its parent)."""
+  import hashlib
+
+  try:
+    ztime = os.path.getmtime(zip_path)
+  except OSError:
+    return []
+  names = {os.path.basename(m.filename): m for m in members if not os.path.basename(m.filename).startswith(".")}
+  out, seen = [], 0
+  here = os.path.dirname(os.path.abspath(zip_path))
+  for base in (here, os.path.dirname(here)):
+    for dirpath, dirnames, filenames in os.walk(base):
+      dirnames[:] = [d for d in dirnames if d not in NOISE_DIRS and not d.startswith(".")]
+      if dirpath[len(base):].count(os.sep) >= 2:
+        dirnames[:] = []
+      for f in filenames:
+        seen += 1
+        if seen > 3000:
+          return out
+        m = names.get(f)
+        p = os.path.join(dirpath, f)
+        if m is None or os.path.abspath(p) == os.path.abspath(zip_path):
+          continue
+        try:
+          if os.path.getmtime(p) <= ztime + 1:
+            continue
+          same = os.path.getsize(p) == m.file_size
+          if same:
+            with zipfile.ZipFile(zip_path) as z, open(p, "rb") as fh:
+              same = hashlib.sha1(z.read(m)).digest() == hashlib.sha1(fh.read()).digest()
+        except (OSError, zipfile.BadZipFile):
+          continue
+        if not same and not any(x.startswith(m.filename + " ") for x in out):
+          out.append(f"{m.filename} (newer file: {p})")
+  return out
+
+
 def check_paths(paths: list[str], roots: list[str]) -> dict:
   import shutil
   import tempfile
@@ -1367,7 +1426,8 @@ def check_paths(paths: list[str], roots: list[str]) -> dict:
         r["errors"].append("empty directory")
       results.append(r)
       for f in sorted(files)[:60]:
-        one(f, f, inputs, skip)
+        if not os.path.basename(f).startswith("."):
+          one(f, f, inputs, skip)
       return
     check_file(path, r)
     if r.get("sheets"):
@@ -1399,8 +1459,14 @@ def check_paths(paths: list[str], roots: list[str]) -> dict:
           r["info"].append(f"{len(members)} members: " + ", ".join(m.filename for m in members[:20]))
           if not members:
             r["errors"].append("empty archive")
+          stale = stale_members(path, members)
+          if stale:
+            r["errors"].append("the archive holds older copies: " + "; ".join(stale[:6]) + ". Rebuild the archive"
+                               " from the current files (the grader reads the archive, not the loose files)")
           for m in members[:40]:
             if m.file_size > 50_000_000 or ".." in m.filename or m.filename.startswith("/"):
+              continue
+            if os.path.basename(m.filename).startswith(".") or "__MACOSX/" in m.filename:
               continue
             dest = z.extract(m, tmp)
             one(dest, f"{label}!{m.filename}", None, skip)
@@ -1409,6 +1475,9 @@ def check_paths(paths: list[str], roots: list[str]) -> dict:
 
   for p in paths:
     one(p, p, input_hashes(roots, p) if roots else None, p)
+  inside = {os.path.basename(r["path"].split("!", 1)[1]) for r in results if "!" in r["path"]}
+  results[:] = [r for r in results if "!" in r["path"] or os.path.basename(r["path"]) not in inside
+                or r["path"] not in paths or not any(x.lower().endswith(".zip") for x in paths)]
   return {"files": results, "errors": sum(len(r["errors"]) for r in results),
           "warnings": sum(len(r["warnings"]) for r in results)}
 

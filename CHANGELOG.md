@@ -7,6 +7,10 @@ an explicit user decision stating the gate result).
 ## context selection, second version (11 Dec 2026, not a default)
 - Finding (run m1 and an offline replay on four dev workspaces): 35-64% of the context pack was the workspace copy
   of the task text, which the worker already holds; the worker never called `search_docs`.
+- `gate` as a repair loop (run e3: the gate found the errors, the worker did not repair them in two rounds): numbered
+  errors worked one at a time, re-check after each round, up to 4 rounds, stop when nothing changes, `check_files`
+  tool for the worker. Checks: stale archive members, IFC violations with an example entity and fix, empty hidden
+  files ignored, a bare member name no longer checked as a path of its own.
 - New switches `gate`, `recheck`, `improve` (all off by default), profile K2ga = K2gc + `reqs,gate,verify,checks,recheck,snapshot,improve`.
   From the grader output of run e1 (three tasks, gemma, 4M): one task delivered its provisional draft (placeholder
   rows, seven empty template sheets, a six-word report), one an IFC model with 579 schema violations, one failed
