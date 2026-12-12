@@ -198,6 +198,17 @@ CHECK_SHARE = float(os.environ.get("CHECK_SHARE", "0.22"))  # time left when the
 # 'register': the task asks for a requirement register when its text matches this; at most this many reviews are sent
 REGISTER_TASK_RE = re.compile(r"(constraint|requirements?|compliance)[ _-]register|register\.(xlsx|csv)", re.I)
 REGISTER_NOTES = 3
+# also a register the task describes by its content: the word, then its requirement and clause/document columns
+REGISTER_DESC_RE = re.compile(r"\bregister\b(?=.{0,400}?\brequirements?\b)(?=.{0,400}?\b(clause|document)\b)", re.I | re.S)
+# 'gate' with 'register': a register with fewer rows than this share of the requirement list (when the list has at
+# least REGISTER_LIST_MIN rows) or fewer than REGISTER_MIN_ROWS is sent back as unfinished
+REGISTER_SHARE = float(os.environ.get("REGISTER_SHARE", "0.25"))
+REGISTER_MIN_ROWS = 8
+REGISTER_LIST_MIN = 20
+
+
+def asks_register(text: str) -> bool:
+  return bool(REGISTER_TASK_RE.search(text) or REGISTER_DESC_RE.search(text))
 REGISTER_NOTE = """## The requirement register is graded work
 Build it as you design, not at the end, from the governing documents themselves:
 - go through every governing document and list each requirement it imposes that applies to this job;
@@ -1045,6 +1056,33 @@ class Workspace:
       lines += [f"  ERROR {e}" for e in f["errors"]] + [f"  WARN  {w}" for w in f["warnings"]]
     return {"errors": errors, "warnings": warnings, "text": clip("\n".join(lines), 12000),
             "n_errors": len(errors), "n_warnings": len(warnings), "missing": missing}
+
+  async def register_gate(self) -> str:
+    """'gate' when the task asks for a register: an error text when none is delivered or it is far thinner than the
+    requirement list read from the governing documents; else ''."""
+    paths = await self.ensure_targets()
+    if not paths or not self.indexed:
+      return ""
+    rep = engine.parse_json_block(await self.run_tools("register", *paths, timeout=120))
+    if not isinstance(rep, dict):
+      return ""
+    regs = rep.get("registers", [])
+    if not regs:
+      return ("requirement register: the task asks for one and no delivered table has a document and a clause column."
+              " File it in the columns the task names, one requirement per row.")
+    reg = max(regs, key=lambda x: x["rows"])
+    listed = reg.get("listed", 0)
+    floor = max(REGISTER_MIN_ROWS, int(listed * REGISTER_SHARE)) if listed >= REGISTER_LIST_MIN else REGISTER_MIN_ROWS
+    if reg["rows"] >= floor:
+      return ""
+    more = ""
+    if listed:
+      more = (f" The requirement list read from the governing documents (requirements.csv beside the harness tools) has"
+              f" {listed} rows and {reg.get('unfiled', 0)} have no register row. Go through it row by row: add every"
+              " requirement that applies and that the design satisfies, with its document, clause and value; leave"
+              " out what does not apply. First rows without an entry: " + " | ".join(reg.get("unfiled_rows", [])[:12]))
+    return (f"{reg['path']}: the requirement register has {reg['rows']} rows; a register this short misses most of what"
+            " applies and the register is graded as strictly as the design." + more)
 
   async def ensure_targets(self) -> list[str]:
     """targets(), reading the output paths from the task text when neither the survey nor the spec has run."""
@@ -2282,7 +2320,7 @@ async def solve(session: taskbridge.Session) -> str:
 
   spec_text = engine.render_spec(spec) if spec else ""
   methods = engine.method_notes(spec) if spec and "route" in PHASES else ""
-  wants_register = "register" in PHASES and bool(REGISTER_TASK_RE.search(session.instruction))
+  wants_register = "register" in PHASES and asks_register(session.instruction)
   register_note = REGISTER_NOTE if wants_register else ""
   enriched = "\n\n".join(x for x in (task, spec_text, context_note, docmap_note, reqs_note, register_note, methods,
                                      pack) if x)
@@ -2369,6 +2407,11 @@ async def solve(session: taskbridge.Session) -> str:
       if not time_for(finish_margin, token_margin):
         break
       gate = await ws.check()
+      if wants_register:
+        thin = await ws.register_gate()
+        if thin:
+          gate["errors"].append(thin)
+          gate["n_errors"] += 1
       same = previous is not None and set(gate["errors"]) == set(previous)
       stuck = stuck + 1 if same else 0
       await metric(session, phase=f"gate{g}", errors=gate["n_errors"], warnings=gate["n_warnings"], stuck=stuck)

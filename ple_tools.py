@@ -1755,9 +1755,43 @@ def clause_found(clause: str, text: str) -> bool:
   return True
 
 
+def clause_key(clause: str) -> str:
+  return squash(re.sub(r"(?i)\b(sections?|sec|clauses?|cl|articles?|art|paragraphs?|para|tables?|figures?|fig)\b\.?|§", " ", clause))
+
+
+def listed_requirements(index_path: str) -> list[dict]:
+  """Rows of requirements.csv, the list the harness read from the governing documents (beside the index)."""
+  import csv
+
+  path = os.path.join(os.path.dirname(index_path), "requirements.csv")
+  try:
+    with open(path, newline="", encoding="utf-8") as fh:
+      return [r for r in csv.DictReader(fh) if (r.get("clause") or "").strip()]
+  except OSError:
+    return []
+
+
+def unfiled_requirements(listed: list[dict], rows: list[dict]) -> list[str]:
+  """Listed requirements whose document and clause appear in no register row."""
+  get = lambda row, pre: next((v for k, v in row.items() if k.startswith(pre)), "")
+  filed = [(squash(get(r, "document")), clause_key(get(r, "clause"))) for r in rows]
+  out = []
+  for req in listed:
+    doc, key = squash(req.get("document", "")), clause_key(req.get("clause", ""))
+    if not key:
+      continue
+    hit = any(c and (c == key or (len(key) >= 3 and key in c) or (len(c) >= 3 and c in key))
+              and (not d or not doc or d in doc or doc in d or d[:12] == doc[:12]) for d, c in filed)
+    if not hit:
+      val = f" [{req.get('value', '')} {req.get('unit', '')}".rstrip() + "]" if req.get("value") else ""
+      out.append(f"{req.get('document', '')} {req.get('clause', '')}: {req.get('requirement', '')[:110]}{val}")
+  return out
+
+
 def register_report(paths: list[str], index_path: str = INDEX_PATH, max_findings: int = 10) -> dict:
   """Deterministic review of a delivered requirement register against the indexed documents."""
   ix = load_index(index_path)
+  listed = listed_requirements(index_path)
   text: dict = collections.defaultdict(list)
   modal: dict = collections.Counter()
   for ch in ix["chunks"]:
@@ -1810,10 +1844,12 @@ def register_report(paths: list[str], index_path: str = INDEX_PATH, max_findings
             and os.path.basename(docs[d]["path"]).lower() not in NOT_REQUIREMENT_DOCS]
     thin = [f"{os.path.basename(docs[d]['path'])}: {modal[d]} requirement phrases" for d in sorted(cited)
             if modal[d] >= 8]
+    unfiled = unfiled_requirements(listed, rows)
     registers.append({"path": label, "sha1": hashlib.sha1(data).hexdigest()[:12], "rows": len(rows),
+                      "listed": len(listed), "unfiled": len(unfiled), "unfiled_rows": unfiled[:15],
                       "bad": len(findings), "findings": findings[:max_findings], "cited_documents": thin[:8],
                       "uncited": [f"{name} ({count})" for count, name in sorted(rest, reverse=True)[:8]]})
-  return {"registers": registers}
+  return {"registers": registers, "listed": len(listed)}
 
 
 def main(argv: list[str]) -> int:

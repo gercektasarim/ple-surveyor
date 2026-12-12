@@ -11,6 +11,12 @@ an explicit user decision stating the gate result).
   run at once and new errors are added to the tool result (at most 6 notes); `check_files` is offered with `early` too.
 - IFC report: for a missing mandatory attribute the report lists every mandatory attribute of that entity with its
   type, read from the schema.
+- Register (run e4, mv: 1 register row filed, about 40 expected): the task describes its register by content
+  ("Register - the requirements you applied: document, clause, ...") and the `register` switch did not recognise it,
+  so no register note and no review were sent. Now recognised by the word followed by its requirement and
+  clause/document columns. The review compares the register with requirements.csv (the list from `reqs`) and names
+  the listed requirements that have no row. With `gate`, a missing register, or one under 8 rows or under 25% of
+  the list, is sent back as unfinished. This changes `register` in every profile that has it.
 - Profile K2gb = K2ga + `early`. Scores not measured yet.
 
 ## context selection, second version (11 Dec 2026, not a default)

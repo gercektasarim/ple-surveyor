@@ -1,5 +1,6 @@
 """Tests for the container-side helpers in harness/ple_tools.py (index, search, context, check, snapshot)."""
 import json
+import pathlib
 import os
 import subprocess
 import sys
@@ -377,3 +378,20 @@ def test_ifc_report_names_the_mandatory_attributes_of_an_incomplete_entity():
   r = {"errors": [], "warnings": [], "info": []}
   T.schema_errors(f, r)
   assert "IfcRectangleProfileDef needs ProfileType (enumeration IfcProfileTypeEnum: (CURVE, AREA))" in r["errors"][0]
+
+
+@pytest.mark.feature("register")
+def test_register_report_counts_listed_requirements_without_a_row(ws):
+  inp = ws["work"] / "inputs"
+  (inp / "XYZ-12_procedure.txt").write_text("Section 3.3 The completion date shall be 250 days.\n"
+                                            "Section 4 The load shall not exceed 40 psf.\n")
+  tool("index", ws["work"], home=ws["home"])
+  (pathlib.Path(ws["home"]).parent / "requirements.csv").write_text(
+      "document,clause,requirement,value,unit,applies_to\n"
+      "XYZ-12_procedure,3.3,completion date,250,days,all\n"
+      "XYZ-12_procedure,Section 4,load limit,40,psf,all\n")
+  out = ws["work"] / "output"
+  out.mkdir(exist_ok=True)
+  (out / "register.csv").write_text("req_id,document,clause,requirement,value\nR1,XYZ-12,Section 3.3,completion,250\n")
+  reg = json.loads(tool("register", out / "register.csv", home=ws["home"]))["registers"][0]
+  assert reg["listed"] == 2 and reg["unfiled"] == 1 and "load limit" in reg["unfiled_rows"][0]

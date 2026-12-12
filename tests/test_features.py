@@ -5,11 +5,15 @@ Simulation results are cached per configuration, so groups that share a configur
 """
 import functools
 import json
+import os
+import subprocess
+import sys
 
 import pytest
 
 import simkit
 
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ALL = "survey,index,spec,validate,pack,route,steps,plan,work,verify,checks,snapshot,audit,assure,research,guard"
 LEGACY = "survey,plan,work,verify,audit"
 
@@ -659,3 +663,18 @@ def test_early_on_script_output_is_checked_at_once_and_repaired_in_the_work_step
 def test_early_off_script_output_is_not_checked_during_work():
   r = sim("work,guard", worker="early")
   assert "early" not in phases_of(r) and "TBD" in r["files"]["results.csv"]
+
+
+@pytest.mark.feature("register")
+def test_register_is_recognised_when_the_task_describes_it_by_its_columns():
+  code = ("import serve; t='**Register** - the requirements you applied: req_id, document, clause, requirement, value';"
+          "print(serve.asks_register(t), serve.asks_register('Register the pump in the asset list.'),"
+          " serve.asks_register('File constraint_register.csv'))")
+  out = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, timeout=60).stdout
+  assert out.split() == ["True", "False", "True"]
+
+
+@pytest.mark.feature("gate")
+def test_gate_sends_back_a_register_far_shorter_than_it_should_be():
+  r = sim("index,work,register,gate", worker="registrar")
+  assert any(l.startswith("gate 1:") and "requirement register has 3 rows" in l for l in r["logs"])

@@ -300,6 +300,11 @@ def render_register(reg: dict) -> str:
     lines.append("Documents in force with requirement wording and no row (requirement phrases): " + ", ".join(reg["uncited"]))
   if reg.get("cited_documents"):
     lines.append("Cited documents, check you have a row for each requirement that applies: " + "; ".join(reg["cited_documents"]))
+  if reg.get("unfiled"):
+    lines.append(f"The requirement list read from the governing documents has {reg['listed']} rows; {reg['unfiled']} of"
+                 " them have no register row (same document and clause). Go through requirements.csv row by row; the"
+                 " first ones without a row:")
+    lines += [f"  * {x}" for x in reg.get("unfiled_rows", [])]
   lines.append("Fix wrong rows, add the requirements that apply and you satisfy; leave out what does not apply.]")
   return "\n".join(lines)
 
