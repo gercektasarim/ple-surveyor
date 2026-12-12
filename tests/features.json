@@ -29,6 +29,7 @@
   "docmap": true,
   "gate": true,
   "early": true,
+  "conform": true,
   "recheck": true,
   "improve": true
 }

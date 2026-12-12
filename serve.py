@@ -193,6 +193,51 @@ objective.
 4. Keep a change only if the objective improves and every hard constraint still holds; then rewrite the affected \
 files so that all deliverables agree with each other.
 Reply with your updated summary, giving the objective before and after."""
+# 'conform': after the gate an independent checker writes one script that tests the delivered files against the
+# requirements, item by item; the harness runs it, sends the failures to the worker and runs it again (same script)
+CONFORM_ROUNDS = int(os.environ.get("CONFORM_ROUNDS", "2"))
+CONFORM_TOKENS = int(os.environ.get("CONFORM_TOKENS", "400000"))
+CONFORM_CALLS = 40
+CONFORM_SYSTEM = """You are an independent compliance checker for engineering deliverables. You did not write them and \
+you do not change them. Working directory: {workdir}.
+
+Write ONE Python script at {script} that tests the delivered files against the requirements, run it, and repair the \
+script until it runs to the end. The harness will run this script again after every fix, so it must read everything \
+from disk each time.
+
+Delivered files: {targets}
+{reqs}
+How to write the tests:
+- Read the task text and the requirement list, then open the governing documents and input tables for the values. \
+Take every limit from the input files and documents, never from the deliverable: an "ok" column, a declared capacity \
+or a stated margin in a deliverable is a claim to be tested, not evidence.
+- Load delivered files and input tables with code (csv, json, openpyxl, zipfile); do not retype their values.
+- Test every item (every row, zone, element, circuit), not a sample.
+- Cover each kind of rule that applies:
+  * limits: a delivered value against the minimum or maximum the documents give for that item;
+  * identifiers: every catalogue item, code, size or id a deliverable cites exists in the input table it comes from;
+  * time: day differences between activities against required minimum ages, durations and orders;
+  * totals over time: sweep the programme or schedule and compare the peak concurrent use of each resource with its \
+stock, capacity or cap;
+  * sizes built from catalogue units: a delivered dimension is a whole combination of the catalogue sizes;
+  * agreement: the same quantity has the same value in every delivered file;
+  * documents in force: a value comes from the latest revision, not a superseded one.
+- Print one line per result, nothing else:
+  FAIL <document clause> | <item> | found <value> | required <value>
+  PASS <document clause> | <n> items
+  SKIP <document clause> | <why it cannot be tested from the files>
+- A test you are not sure of is still worth printing; say what you compared.
+
+Do not edit, move or delete any delivered file. When the script runs, reply with its path and the number of FAIL lines."""
+CONFORM_PROMPT = """An independent compliance check ran a test script on your delivered files ({script}; do not edit \
+it). It reports {n} failures in {groups} rules:
+{fails}
+
+Work through the rules in order. For each one open the cited clause and the input table: if the delivered design \
+breaks the rule, change the design so that every item passes, then rewrite every delivered file that holds the \
+affected values so they agree with each other (and rebuild the archive if there is one). If the test itself misreads \
+the rule, leave the design and say why in your summary. Do not hide a failure by editing a claim column: the design \
+values must change. Run `python3 {script}` after each fix to see what is left. Then reply with your updated summary."""
 PLAN_SHARE = float(os.environ.get("PLAN_SHARE", "0.08"))  # planner's share of the clock
 CHECK_SHARE = float(os.environ.get("CHECK_SHARE", "0.22"))  # time left when the worker stops
 # 'register': the task asks for a requirement register when its text matches this; at most this many reviews are sent
@@ -2145,6 +2190,93 @@ def role_tools(ws: Workspace, write: bool, research: bool = False) -> list[dict[
   return tools
 
 
+def conform_lines(output: str) -> tuple[list[str], int]:
+  """(FAIL lines, number of PASS lines) of a conformance script's output."""
+  lines = [l.strip() for l in output.splitlines()]
+  return [l for l in lines if l.startswith("FAIL ")], sum(l.startswith("PASS ") for l in lines)
+
+
+def conform_groups(fails: list[str], rules: int = 12, each: int = 2) -> tuple[str, int]:
+  """The failures grouped by rule (the text before the first '|'), numbered, with a count and the first lines."""
+  groups: dict[str, list[str]] = {}
+  for line in fails:
+    groups.setdefault(line[5:].split("|")[0].strip()[:80], []).append(line)
+  out = []
+  for i, (rule, lines) in enumerate(sorted(groups.items(), key=lambda kv: -len(kv[1]))[:rules], 1):
+    out.append(f"{i}. {rule}: {len(lines)} items fail")
+    out += [f"   {clip(l, 300)}" for l in lines[:each]]
+  return "\n".join(out), len(groups)
+
+
+async def conform(ws: "Workspace", worker: "Agent", summary: str, reqs_path: str, finish_margin: float,
+                  token_margin: int, has_time) -> str:
+  """'conform': checker writes the test script; the harness runs it, the worker repairs, the harness runs it again."""
+  session = ws.session
+  script = f"{posixpath.dirname(ws.tools_path)}/conform.py"
+  targets = await ws.ensure_targets()
+  if not targets:
+    return summary
+  await ws.snapshot("save", "conform")
+  before_prints = await ws.prints(targets)
+  reqs = (f"Requirement list read from the governing documents (may be incomplete): {reqs_path} (columns document,"
+          " clause, requirement, value, unit, applies_to)\n") if reqs_path else ""
+  left = ws.tokens_left()
+  checker = Agent(
+      ws, CONFORM_SYSTEM.format(workdir=session.workdir, script=script, targets=", ".join(targets[:12]), reqs=reqs),
+      f"## Task\n{session.instruction}\n\nWrite and run the test script now.",
+      role_tools(ws, write=False) + [WRITE_TOOL], finish_margin, name="checker",
+      tokens_until=max(token_margin, (left or 0) - CONFORM_TOKENS) if TOKEN_BUDGET else 0,
+      max_calls=CONFORM_CALLS, cap_tokens=CONFORM_TOKENS,
+      wrap_up="Stop now: make sure the script runs to the end and reply with its path.")
+  await checker.run()
+  if await ws.prints(targets) != before_prints:  # the checker must not touch the deliverables
+    await ws.snapshot("restore", "conform")
+  try:
+    code = await session.read_file(script)
+  except Exception:  # pylint: disable=broad-except
+    code = b""
+  if not code.strip():
+    await metric(session, phase="conform", skipped="no script", calls=checker.calls, tokens=checker.used)
+    return summary
+
+  async def run() -> tuple[list[str], int, str]:
+    await session.write_file(script, code)  # the checker's script, not an edited one
+    res = await session.exec(f"cd {shlex.quote(session.workdir or '/tmp')} && python3 {shlex.quote(script)}", 300)
+    fails, passes = conform_lines(res["output"] or "")
+    return fails, passes, (res["output"] or "")[-400:]
+
+  fails, passes, tail = await run()
+  if not fails and not passes:
+    await metric(session, phase="conform", skipped="script printed no result", calls=checker.calls,
+                 tokens=checker.used, tail=tail[-200:])
+    return summary
+  base = await ws.check()
+  for c in range(1, CONFORM_ROUNDS + 1):
+    listed, groups = conform_groups(fails)
+    await metric(session, phase=f"conform{c}", fails=len(fails), rules=groups, passes=passes,
+                 calls=checker.calls, tokens=checker.used)
+    if not fails or not has_time():
+      break
+    await session.log(f"conform {c}: " + listed[:1500])
+    await ws.snapshot("save", "conform")
+    kept = summary
+    worker.until, worker.tokens_until = finish_margin, token_margin
+    worker.messages.append({"role": "user", "content": CONFORM_PROMPT.format(
+        script=script, n=len(fails), groups=groups, fails=listed)})
+    summary = await worker.run() or summary
+    after = await ws.check()
+    now, passes, _ = await run()
+    if after["n_errors"] > base["n_errors"] or set(after["missing"]) - set(base["missing"]) or len(now) > len(fails):
+      await ws.snapshot("restore", "conform")
+      await metric(session, phase="conform_end", fails=len(fails), rolled_back=True, fails_after=len(now),
+                   check_errors=after["n_errors"])
+      return kept
+    fails = now
+  else:
+    await metric(session, phase="conform_end", fails=len(fails), rolled_back=False)
+  return summary
+
+
 async def metric(session: taskbridge.Session, **fields: Any) -> None:
   """One machine-readable line per phase for the offline analysis (analysis/classify.py reads 'metric {...}')."""
   await session.log("metric " + json.dumps(fields, default=str))
@@ -2307,7 +2439,7 @@ async def solve(session: taskbridge.Session) -> str:
                  tokens=len(pack) // 4, refs=len(refs), documents=len({c.get("path") for c in chosen}))
 
   # ---- requirement register from the governing documents
-  reqs_note = ""
+  reqs_note = reqs_path = ""
   reqs_spent = 0  # the planning steps' token floors move down by this, or the extraction would leave them nothing
   if "reqs" in PHASES and ws.indexed and time_for(left_at(1 - PLAN_SHARE), tokens_at(1 - PLAN_SHARE - REQS_SHARE)):
     before = ws.spent
@@ -2317,6 +2449,7 @@ async def solve(session: taskbridge.Session) -> str:
       path = f"{posixpath.dirname(ws.tools_path or TOOLS_DIR + '/x')}/requirements.csv"
       await session.write_file(path, engine.requirements_csv(reqs))
       reqs_note = engine.render_requirements(reqs, path, REQS_SHOW_CHARS)
+      reqs_path = path
 
   spec_text = engine.render_spec(spec) if spec else ""
   methods = engine.method_notes(spec) if spec and "route" in PHASES else ""
@@ -2426,6 +2559,12 @@ async def solve(session: taskbridge.Session) -> str:
           stuck=GATE_STUCK if same else "")})
       previous = gate["errors"]
       summary = await worker.run() or summary
+
+  # ---- conformance: an independent test script on the delivered files, failures back to the worker
+  if "conform" in PHASES and ws.tools_path and time_for(finish_margin, token_margin) and (
+      not TOKEN_BUDGET or (ws.tokens_left() or 0) > max(3 * token_margin, TOKEN_BUDGET // 6)):
+    summary = await conform(ws, worker, summary, reqs_path, finish_margin, token_margin,
+                            lambda: time_for(finish_margin, token_margin))
 
   # ---- verification (P5: deterministic checks + per-criterion evidence), with rollback (P4)
   rounds = 0

@@ -678,3 +678,24 @@ def test_register_is_recognised_when_the_task_describes_it_by_its_columns():
 def test_gate_sends_back_a_register_far_shorter_than_it_should_be():
   r = sim("index,work,register,gate", worker="registrar")
   assert any(l.startswith("gate 1:") and "requirement register has 3 rows" in l for l in r["logs"])
+
+
+# ---------------------------------------------------------------- conformance script
+@pytest.mark.feature("conform")
+def test_conform_on_failures_of_the_test_script_go_to_the_worker_and_are_rechecked():
+  r = sim("work,conform")
+  ph = phases_of(r)
+  assert ph["conform1"]["fails"] == 1 and ph["conform2"]["fails"] == 0 and r["roles"]["conform_fix"] == 1
+  assert "TBD" not in r["files"]["results.csv"]
+
+
+@pytest.mark.feature("conform")
+def test_conform_on_harmful_repair_is_rolled_back():
+  r = sim("work,conform", worker="conformbad")
+  assert phases_of(r)["conform_end"]["rolled_back"] is True and "memo.md" in r["files"]
+
+
+@pytest.mark.feature("conform")
+def test_conform_off_no_checker_runs():
+  r = plain()
+  assert "checker" not in r["seen"] and not any(k.startswith("conform") for k in phases_of(r))

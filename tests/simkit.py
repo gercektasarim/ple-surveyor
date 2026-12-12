@@ -168,7 +168,7 @@ def role_of(system: str) -> str:
   for key, role in (("machine-readable specification", "spec"), ("list the requirements they impose", "reqs"), ("You plan an engineering task", "planner"),
                     ("Before any work starts", "design"), ("The work is finished", "final"),
                     ("research assistant", "researcher"), ("You review an engineer", "verifier"),
-                    ("estimate, before delivery", "prescore")):
+                    ("estimate, before delivery", "prescore"), ("independent compliance checker", "checker")):
     if key in system:
       return role
   return "worker"
@@ -194,6 +194,13 @@ class Script:
     last = json.dumps(messages[-1].get("content", ""))
     if role == "spec":
       return "json:\n" + json.dumps(SPEC_JSON), None
+    if role == "checker":  # writes a test script: a TBD cell in the results table fails
+      path = re.search(r"script at (/\S+\.py)", system).group(1)
+      if k == 1:
+        return "", ("write_file", {"path": path, "content":
+                    "import glob\nt = open(glob.glob('output/results.csv')[0]).read()\n"
+                    "print('FAIL Criteria 2 | F3 | found TBD | required a number' if 'TBD' in t else 'PASS Criteria 2 | 3 items')\n"})
+      return f"{path}: written.", None
     if role == "planner":
       if k == 1 and "search_docs" in names:
         return "", ("search_docs", {"query": "allowable bearing pressure"})
@@ -342,6 +349,11 @@ class Script:
       if "check_files" in names and not self.n["self_check"]:
         self.n["self_check"] += 1
         return "", ("check_files", {})
+      return "", ("bash", {"command": f"printf '{GOOD_CSV}' > output/results.csv"})
+    if "independent compliance check" in last:
+      self.n["conform_fix"] += 1
+      if WORKER == "conformbad":  # a harmful repair: the memo is deleted
+        return "", ("bash", {"command": "rm -f output/memo.md"})
       return "", ("bash", {"command": f"printf '{GOOD_CSV}' > output/results.csv"})
     if "one improvement pass" in last:
       self.n["improved"] += 1

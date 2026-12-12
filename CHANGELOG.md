@@ -4,6 +4,16 @@ Every change that alters behaviour is measured before it becomes a default (anal
 `submission.yaml` change only with a decision recorded in analysis/benchmark_history.md (a gate ACCEPT, or
 an explicit user decision stating the gate result).
 
+## conformance script (12 Dec 2026, not a default)
+- Finding (grader output of runs e1-e5, frame task): no item passes every hard rule family; the failures are design
+  rules the harness verifier did not test (an activity earlier than its minimum age, an item not in the input
+  catalogue, peak concurrent use above stock, a declared capacity below the demand, a size that is not a combination
+  of catalogue units). The verifier judged the same deliverables 11 of 12 criteria PASS.
+- New switch `conform` (off by default): an independent checker writes one test script for the delivered files, the
+  harness runs it, the worker repairs the failures, the harness runs the same script again; rollback when the file
+  checks get worse or failures rise. Profile K2gf = K2gb + `conform` - `improve` (they compete for the same budget).
+- Scores not measured yet.
+
 ## early file check (12 Dec 2026, not a default)
 - Finding (run e4, data-hall): the delivered script wrote an IFC model with 260 schema violations; the worker saw the
   first schema report at step 357 of 369, in the gate, and the budget ended after two repair rounds.
