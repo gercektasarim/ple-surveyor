@@ -293,6 +293,16 @@ class Script:
         return "", ("bash", {"command": "mkdir -p output && printf 'item,load_kN,pressure_psf,ok\\r\\n' >"
                                         f" output/results.csv && printf '{MEMO}\\n' > output/memo.md  # python"})
       return "Summary: wrote output/results.csv and output/memo.md.", None
+    if WORKER == "early":  # its script writes a table with a placeholder cell, until the file check says so
+      self.n["early_note"] += "File check of the deliverables" in last
+      if self.n["early_note"] and self.n["wrote"] == 1:
+        self.n["wrote"] += 1
+        return "", ("bash", {"command": f"printf '{GOOD_CSV}' > output/results.csv  # python"})
+      if not self.n["wrote"]:
+        self.n["wrote"] += 1
+        return "", ("bash", {"command": f"mkdir -p output && printf '{TBD_CSV}' > output/results.csv && printf"
+                                        f" '{MEMO}\\n' > output/memo.md  # python"})
+      return "Summary: wrote output/results.csv and output/memo.md.", None
     if WORKER == "crasher":  # the same script error again and again
       self.n["redirected"] += "Python error" in last
       self.n["runs"] += 1

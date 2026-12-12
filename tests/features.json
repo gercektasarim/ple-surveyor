@@ -28,6 +28,7 @@
   "pack2": true,
   "docmap": true,
   "gate": true,
+  "early": true,
   "recheck": true,
   "improve": true
 }

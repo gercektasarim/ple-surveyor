@@ -1026,6 +1026,24 @@ def check_ifc(path: str, r: dict) -> None:
     r["errors"].append(f"{len(bare)} of {n} elements have no geometric Representation ($): {', '.join(bare[:5])}")
 
 
+def mandatory_attributes(schema: str, entity: str, limit: int = 8) -> list:
+  """'Name (type)' of every attribute of an IFC entity that must be given, read from the schema."""
+  try:
+    import ifcopenshell  # type: ignore
+
+    decl = ifcopenshell.ifcopenshell_wrapper.schema_by_name(schema).declaration_by_name(entity)
+    out = []
+    for attr, derived in zip(decl.all_attributes(), decl.derived()):
+      if derived or attr.optional():
+        continue
+      kind = re.sub(r"\s+", " ", str(attr.type_of_attribute()))
+      kind = re.sub(r"^<|>$", "", kind)
+      out.append(f"{attr.name()} ({kind[:70]})")
+    return out[:limit]
+  except Exception:  # pylint: disable=broad-except
+    return []
+
+
 def schema_errors(f, r: dict) -> None:
   """IFC schema (EXPRESS attribute) validation with ifcopenshell.validate, grouped by attribute."""
   try:
@@ -1060,6 +1078,14 @@ def schema_errors(f, r: dict) -> None:
   if "not optional" in words:
     hints.append("fill every mandatory attribute by keyword (f.create_entity('IfcX', Attr=value)); positional"
                  " arguments shift when one is left out")
+    seen = []
+    for (m, a), _ in top:
+      entity = a.split(".")[0]
+      if "not optional" in m and entity and entity not in seen:
+        seen.append(entity)
+        need = mandatory_attributes(f.schema, entity)
+        if need:
+          hints.append(f"{entity} needs " + ", ".join(need))
   if "IfcRelDefinesByProperties" in " ".join(sample.values()) or "Representation" in words:
     hints.append("the ifcopenshell.api functions (root.create_entity, context.add_context, geometry.*,"
                  " pset.add_pset + pset.edit_pset, spatial.assign_container) write valid entities; prefer them to"

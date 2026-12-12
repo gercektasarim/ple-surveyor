@@ -246,6 +246,9 @@ GUARD_STOP = int(os.environ.get("GUARD_STOP", "1"))
 DRAFT_CLIP = int(os.environ.get("DRAFT_CLIP", "1500"))
 # guard: after this many script runs in a row with a Python error (and every such step after) the worker is redirected
 SCRIPT_FAILS = 2
+# 'early' (needs 'guard'): after a script run that changed a deliverable the file checks run at once and their
+# errors are added to the tool result, at most this many times (the gate otherwise reports them only at the end)
+EARLY_NOTES = int(os.environ.get("EARLY_NOTES", "6"))
 # argument names some models use for write_file's path
 PATH_ALIASES = ("file_path", "filepath", "filename", "file_name", "file", "target_file")
 # 'autopath': text sent to write_file without a path goes to the one missing deliverable of its kind, and a script
@@ -1271,6 +1274,10 @@ class Agent:
     self.guard = False  # set for the worker when 'guard' is on: notes after a script run
     self.script_fails = 0  # guard: script runs in a row that ended in a Python error
     self.hollow_seen: set[str] = set()  # guard: header-only tables already pointed out
+    self.early = False  # set for the worker when 'early' is on: file checks after a script run
+    self.early_prints: dict[str, str] = {}  # early: the deliverables as last checked
+    self.early_seen: set[str] | None = None  # early: the errors last shown
+    self.early_notes = 0
     self.unsaved = 0  # write_file calls without a path, kept in scratch files
     self.autopacked = False  # 'autopack': the mid-step pack was made
     self.draft = False  # set for the worker when 'draft' is on
@@ -1444,13 +1451,34 @@ class Agent:
               " example (python3 -c \"import inspect, pkg; print(inspect.signature(pkg.func)); help(pkg.func)\") and"
               " try that one call alone. Get a first valid output from the parts that work, then add the rest.]")
     self.script_fails = 0
+    early = await self.early_check()
     hollow = [p for p in await self.ws.hollow_targets() if p not in self.hollow_seen]
     if not hollow:
-      return ""
+      return early
     self.hollow_seen.update(hollow)
     await metric(self.session, phase="guard_hollow", files=len(hollow), calls=self.calls)
     return (f"\n\n[These deliverables now hold only a header row, no data: {', '.join(hollow[:8])}. The script ran but"
-            " produced nothing: print the number of rows at each step, find where they are lost, and fix it.]")
+            " produced nothing: print the number of rows at each step, find where they are lost, and fix it.]") + early
+
+  async def early_check(self) -> str:
+    """'early': when a script run changed a deliverable, run the file checks now and report new errors."""
+    if not self.early or self.early_notes >= EARLY_NOTES or not self.ws.tools_path:
+      return ""
+    now = await self.ws.prints(await self.ws.ensure_targets())
+    if not now or now == self.early_prints:
+      return ""
+    self.early_prints = now
+    errors = [e for e in (await self.ws.check())["errors"] if not e.endswith(": does not exist")]
+    if not errors or set(errors) == self.early_seen:
+      self.early_seen = set(errors)
+      return ""
+    self.early_seen = set(errors)
+    self.early_notes += 1
+    await metric(self.session, phase="early", errors=len(errors), calls=self.calls)
+    listed = "\n".join(f"{i}. {clip(e, 1200)}" for i, e in enumerate(errors[:6], 1))
+    return ("\n\n[File check of the deliverables as they are on disk now, the same check that runs at the end:\n"
+            f"{listed}\nThese are facts about the files. Fix them now, before adding anything else: a file that fails"
+            " this check is not graded. Call check_files after each fix.]")
 
   async def register_review(self) -> str:
     """'register': review the register on disk whenever its content changes (no model call)."""
@@ -2071,7 +2099,7 @@ def role_tools(ws: Workspace, write: bool, research: bool = False) -> list[dict[
     tools.append(SEARCH_TOOL)
   if write and ws.steps:
     tools.append(PLAN_STATUS_TOOL)
-  if write and ws.tools_path and "gate" in PHASES:
+  if write and ws.tools_path and ("gate" in PHASES or "early" in PHASES):
     tools.append(CHECK_TOOL)
   if research:
     tools.append(RESEARCH_TOOL)
@@ -2325,6 +2353,7 @@ async def solve(session: taskbridge.Session) -> str:
     worker.guard_marks = sorted(GUARD_AT)
     worker.guard_stop = GUARD_STOP
     worker.guard = True
+    worker.early = "early" in PHASES
     worker.draft = "draft" in PHASES
   if "guard" in PHASES or "autopack" in PHASES:
     await ws.fingerprint_targets()

@@ -4,6 +4,15 @@ Every change that alters behaviour is measured before it becomes a default (anal
 `submission.yaml` change only with a decision recorded in analysis/benchmark_history.md (a gate ACCEPT, or
 an explicit user decision stating the gate result).
 
+## early file check (12 Dec 2026, not a default)
+- Finding (run e4, data-hall): the delivered script wrote an IFC model with 260 schema violations; the worker saw the
+  first schema report at step 357 of 369, in the gate, and the budget ended after two repair rounds.
+- New switch `early` (off by default, needs `guard`): after a script run that changed a deliverable the file checks
+  run at once and new errors are added to the tool result (at most 6 notes); `check_files` is offered with `early` too.
+- IFC report: for a missing mandatory attribute the report lists every mandatory attribute of that entity with its
+  type, read from the schema.
+- Profile K2gb = K2ga + `early`. Scores not measured yet.
+
 ## context selection, second version (11 Dec 2026, not a default)
 - Finding (run m1 and an offline replay on four dev workspaces): 35-64% of the context pack was the workspace copy
   of the task text, which the worker already holds; the worker never called `search_docs`.

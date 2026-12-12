@@ -366,3 +366,14 @@ def test_check_archive_stale_member_hidden_file_and_member_path(ws):
   rep = T.check_paths([str(out / "submission.zip")], [])
   errors = " | ".join(e for f in rep["files"] for e in f["errors"])
   assert "older copies: results.csv" in errors and "Rebuild the archive" in errors
+
+
+@pytest.mark.feature("gate")
+def test_ifc_report_names_the_mandatory_attributes_of_an_incomplete_entity():
+  ifcopenshell = pytest.importorskip("ifcopenshell")
+  T = load_tools()
+  f = ifcopenshell.file(schema="IFC4")
+  f.create_entity("IfcRectangleProfileDef", XDim=1.0, YDim=2.0)
+  r = {"errors": [], "warnings": [], "info": []}
+  T.schema_errors(f, r)
+  assert "IfcRectangleProfileDef needs ProfileType (enumeration IfcProfileTypeEnum: (CURVE, AREA))" in r["errors"][0]

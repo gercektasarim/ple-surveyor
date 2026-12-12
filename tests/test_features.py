@@ -645,3 +645,17 @@ def test_improve_skipped_while_file_checks_fail():
 @pytest.mark.feature("improve")
 def test_improve_off():
   assert "improve" not in phases_of(sim("work,gate"))
+
+
+# ---------------------------------------------------------------- early file check
+@pytest.mark.feature("early")
+def test_early_on_script_output_is_checked_at_once_and_repaired_in_the_work_step():
+  r = sim("work,guard,early", worker="early")
+  assert phases_of(r)["early"]["errors"] >= 1 and r["roles"]["early_note"] >= 1
+  assert "TBD" not in r["files"]["results.csv"]
+
+
+@pytest.mark.feature("early")
+def test_early_off_script_output_is_not_checked_during_work():
+  r = sim("work,guard", worker="early")
+  assert "early" not in phases_of(r) and "TBD" in r["files"]["results.csv"]
