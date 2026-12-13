@@ -21,6 +21,8 @@ Usage (always `python3 /tmp/.ple/ple_tools.py <command> ...`):
   pdf <file> [--pages a-b]    text per page
   dxf <file>                  layers, entity counts, text/mtext/dimension strings, extents
   ifc <file>                  schema, entity counts, named elements, property sets
+  ifcrecipe                   a tested ifcopenshell script: spatial structure, solids with geometry, validation
+  ifcattrs <Entity>...        the attributes of IFC4 entities in order (near names for a wrong one)
   zip <file>                  member list with sizes
   pylibs                      which engineering libraries import in this container
   deliverables <text-file>    absolute output paths mentioned in a task text, and whether they exist
@@ -386,7 +388,7 @@ def zipinfo(path: str) -> str:
 def pylibs() -> str:
   libs = ["openpyxl", "pandas", "numpy", "scipy", "docx", "pypdf", "PyPDF2", "pdfplumber", "fitz", "ezdxf",
           "ifcopenshell", "shapely", "matplotlib", "reportlab", "xlsxwriter", "pptx", "lxml", "yaml", "sympy",
-          "networkx", "trimesh", "pint"]
+          "networkx", "trimesh", "pint", "pytest"]
   have, missing = [], []
   for name in libs:
     try:
@@ -991,7 +993,9 @@ def check_ifc(path: str, r: dict) -> None:
       r["errors"].append("no building elements (IfcProduct) in the model")
     if bare:
       r["errors"].append(f"{len(bare)} of {len(products)} products have no geometric Representation (e.g. "
-                         + ", ".join(f"{e.is_a()} {getattr(e, 'Name', '') or '#' + str(e.id())}" for e in bare[:5]) + ")")
+                         + ", ".join(f"{e.is_a()} {getattr(e, 'Name', '') or '#' + str(e.id())}" for e in bare[:5])
+                         + f"). A tested example that gives an element a solid and a placement: python3 -I"
+                           f" {os.path.abspath(__file__)} ifcrecipe")
     schema_errors(f, r)
     return
   except ImportError:
@@ -1044,13 +1048,116 @@ def mandatory_attributes(schema: str, entity: str, limit: int = 8) -> list:
     return []
 
 
+def basic_where_rules(f) -> list:
+  """Two IFC4 where rules that fail often, checked without the rule executor: a proxy without Name, and
+  PredefinedType USERDEFINED without ObjectType."""
+  out = []
+  for e in f.by_type("IfcProduct"):
+    if e.is_a("IfcBuildingElementProxy") and not getattr(e, "Name", None):
+      out.append({"message": "exists(self.Name)", "attribute": "IfcBuildingElementProxy.HasObjectName",
+                  "instance": str(e)})
+    if str(getattr(e, "PredefinedType", "") or "") == "USERDEFINED" and not getattr(e, "ObjectType", None):
+      typed = any(rel.is_a("IfcRelDefinesByType") for rel in getattr(e, "IsTypedBy", None) or [])
+      if not typed:
+        out.append({"message": "PredefinedType USERDEFINED without ObjectType",
+                    "attribute": f"{e.is_a()}.CorrectPredefinedType", "instance": str(e)})
+  return out
+
+
+IFC_RECIPE = '''# A tested ifcopenshell (0.8) pattern: project, units, context, storey, then solids with geometry.
+import numpy, ifcopenshell, ifcopenshell.api
+run = ifcopenshell.api.run
+f = run("project.create_file", version="IFC4")
+project = run("root.create_entity", f, ifc_class="IfcProject", name="Project")
+run("unit.assign_unit", f)                       # millimetres
+ctx = run("context.add_context", f, context_type="Model")
+body = run("context.add_context", f, context_type="Model", context_identifier="Body",
+           target_view="MODEL_VIEW", parent=ctx)
+site = run("root.create_entity", f, ifc_class="IfcSite", name="Site")
+building = run("root.create_entity", f, ifc_class="IfcBuilding", name="Building")
+storey = run("root.create_entity", f, ifc_class="IfcBuildingStorey", name="Level 0")
+run("aggregate.assign_object", f, products=[site], relating_object=project)
+run("aggregate.assign_object", f, products=[building], relating_object=site)
+run("aggregate.assign_object", f, products=[storey], relating_object=building)
+
+def box(ifc_class, name, cx, cy, z0, dx, dy, dz, predefined_type="", object_type=None):
+    """A dx*dy*dz box (mm) whose footprint centre is (cx, cy) and whose underside is at z0."""
+    el = run("root.create_entity", f, ifc_class=ifc_class, name=name, predefined_type=predefined_type)
+    if object_type:
+        el.ObjectType = object_type              # needed when PredefinedType is USERDEFINED
+    profile = f.create_entity("IfcRectangleProfileDef", ProfileType="AREA", XDim=float(dx), YDim=float(dy))
+    solid = f.create_entity("IfcExtrudedAreaSolid", SweptArea=profile, Depth=float(dz),
+                            ExtrudedDirection=f.create_entity("IfcDirection", DirectionRatios=(0.0, 0.0, 1.0)))
+    rep = f.create_entity("IfcShapeRepresentation", ContextOfItems=body, RepresentationIdentifier="Body",
+                          RepresentationType="SweptSolid", Items=[solid])
+    run("geometry.assign_representation", f, product=el, representation=rep)
+    m = numpy.eye(4)                             # rotate with m[:3, :3]; translation is in METRES
+    m[:3, 3] = (cx / 1000.0, cy / 1000.0, z0 / 1000.0)
+    run("geometry.edit_object_placement", f, product=el, matrix=m)
+    run("spatial.assign_container", f, products=[el], relating_structure=storey)
+    return el
+
+col = box("IfcColumn", "C1", 1000, 2000, 0, 400, 400, 3000)
+pset = run("pset.add_pset", f, product=col, name="Pset_Example")
+run("pset.edit_pset", f, pset=pset, properties={"Mark": "C1"})
+f.write("model.ifc")
+
+# Other profile: IfcArbitraryClosedProfileDef(ProfileType="AREA", OuterCurve=IfcPolyline(Points=[2D points,
+# first point repeated at the end])); coordinates are floats: Coordinates=(0.0, 0.0), never ints.
+# Check before delivering (the same validation a grader runs):
+import ifcopenshell.validate
+log = ifcopenshell.validate.json_logger()
+ifcopenshell.validate.validate(ifcopenshell.open("model.ifc"), log, express_rules=True)
+print(len(log.statements), "violations"); [print(s["message"][:300]) for s in log.statements[:5]]
+'''
+
+
+def ifc_attrs(names: list, schema: str = "IFC4") -> str:
+  """The attributes of IFC entities in positional order, read from the installed schema; near names for a wrong one."""
+  import difflib
+
+  try:
+    import ifcopenshell  # type: ignore
+
+    sch = ifcopenshell.ifcopenshell_wrapper.schema_by_name(schema)
+  except Exception as exc:  # pylint: disable=broad-except
+    return f"ifcopenshell schema {schema} not available: {type(exc).__name__}: {exc}"[:300]
+  known = [d.name() for d in sch.declarations()]
+  lower = {k.lower(): k for k in known}
+  lines = []
+  for name in names[:8]:
+    real = lower.get(name.lower())
+    if not real:
+      near = difflib.get_close_matches(name, known, n=5, cutoff=0.6)
+      lines.append(f"{name}: not in {schema}." + (f" Near names: {', '.join(near)}" if near else ""))
+      continue
+    decl = sch.declaration_by_name(real)
+    if not hasattr(decl, "all_attributes"):
+      lines.append(f"{real}: a type, not an entity ({re.sub(chr(10), ' ', str(decl))[:160]})")
+      continue
+    parts = []
+    for attr, derived in zip(decl.all_attributes(), decl.derived()):
+      kind = re.sub(r"^<|>$", "", re.sub(r"\s+", " ", str(attr.type_of_attribute())))[:60]
+      parts.append(f"{attr.name()}{' [derived]' if derived else ' [optional]' if attr.optional() else ''}: {kind}")
+    note = " ABSTRACT, use a subtype: " + ", ".join(x.name() for x in decl.subtypes()[:8]) if decl.is_abstract() else ""
+    lines.append(f"{real}{note}\n  " + "\n  ".join(parts))
+  return "\n".join(lines)
+
+
 def schema_errors(f, r: dict) -> None:
   """IFC schema (EXPRESS attribute) validation with ifcopenshell.validate, grouped by attribute."""
   try:
     import ifcopenshell.validate as validate  # type: ignore
 
     log = validate.json_logger()
-    validate.validate(f, log, express_rules=False)
+    try:  # the EXPRESS where rules too (needs pytest's assertion module in the container)
+      validate.validate(f, log, express_rules=True)
+    except Exception as exc:  # pylint: disable=broad-except
+      log = validate.json_logger()
+      validate.validate(f, log, express_rules=False)
+      r["warnings"].append(f"EXPRESS where rules not run here ({type(exc).__name__}: {exc})"[:160]
+                           + "; two common ones were checked directly")
+      log.statements.extend(basic_where_rules(f))
   except Exception as exc:  # pylint: disable=broad-except
     r["warnings"].append(f"schema validation not run: {type(exc).__name__}: {exc}"[:200])
     return
@@ -1092,6 +1199,10 @@ def schema_errors(f, r: dict) -> None:
                  " hand-built ones")
   if any(a.endswith(".GlobalId") for (_, a), _ in top):
     hints.append("GlobalId: use ifcopenshell.api root.create_entity, or pass GlobalId=ifcopenshell.guid.new()")
+  if "HasObjectName" in words:
+    hints.append("every IfcBuildingElementProxy needs a Name (root.create_entity(..., name='...'), or el.Name = '...')")
+  if "CorrectPredefinedType" in words:
+    hints.append("PredefinedType USERDEFINED needs ObjectType set on the element (or on its type object)")
   if any(a.endswith(".HasProperties") for (_, a), _ in top):
     hints.append("an IfcPropertySet needs at least one property (ifcopenshell.api pset.edit_pset), or omit it")
   r["errors"].append(f"{len(log.statements)} IFC schema violations: "
@@ -1878,6 +1989,10 @@ def main(argv: list[str]) -> int:
       text = dxf(args[0])
     elif cmd == "ifc":
       text = ifc(args[0])
+    elif cmd == "ifcrecipe":
+      text = IFC_RECIPE
+    elif cmd == "ifcattrs":
+      text = ifc_attrs(args)
     elif cmd == "zip":
       text = zipinfo(args[0])
     elif cmd == "pylibs":

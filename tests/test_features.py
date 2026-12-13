@@ -665,6 +665,18 @@ def test_early_off_script_output_is_not_checked_during_work():
   assert "early" not in phases_of(r) and "TBD" in r["files"]["results.csv"]
 
 
+@pytest.mark.feature("ifc")
+def test_ifc_on_a_script_that_fails_on_an_ifc_name_gets_the_schema_note():
+  r = sim("work,guard,ifc", worker="ifcfail")
+  assert phases_of(r)["ifc_hint"]["entities"] == 1 and r["roles"]["ifc_note"] == 1
+
+
+@pytest.mark.feature("ifc")
+def test_ifc_off_a_failed_ifc_script_gets_no_schema_note():
+  r = sim("work,guard", worker="ifcfail")
+  assert "ifc_hint" not in phases_of(r) and r["roles"]["ifc_note"] == 0
+
+
 @pytest.mark.feature("register")
 def test_register_is_recognised_when_the_task_describes_it_by_its_columns():
   code = ("import serve; t='**Register** - the requirements you applied: req_id, document, clause, requirement, value';"

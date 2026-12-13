@@ -4,6 +4,21 @@ Every change that alters behaviour is measured before it becomes a default (anal
 `submission.yaml` change only with a decision recorded in analysis/benchmark_history.md (a gate ACCEPT, or
 an explicit user decision stating the gate result).
 
+## IFC where rules and schema notes (13 Dec 2026, not a default)
+- Finding (run e6, data-hall): the early file check cut the schema violations of the delivered model from 518 to 39,
+  but the 39 left were EXPRESS where rules (a proxy element without Name), which the file check did not run
+  (`express_rules=False`), so the worker never saw them. All 225 elements had no geometry: the worker tried IFC
+  entities one at a time (about 25 failed calls on wrong entity and attribute names) and gave up.
+- File check: IFC validation now runs the where rules too. Where the rule executor cannot run in the container
+  (it needs pytest), two common rules are checked directly (proxy without Name; USERDEFINED without ObjectType) and
+  a warning says so. The "no geometric Representation" error points to the recipe. This changes every profile with
+  `gate` or `early`.
+- Tool commands: `ifcattrs <Entity>...` (attributes in positional order, near names for a wrong one) and `ifcrecipe`
+  (a tested ifcopenshell 0.8 script: project, units, context, storey, a box with extruded solid, placement and
+  property set, validation with where rules). Library knowledge only, nothing from a task.
+- New switch `ifc` (off by default, needs `guard`): after a script fails on an IFC name the attribute list of that
+  entity is added to the tool result. Profile K2gg = K2gb + `ifc`. Scores not measured yet.
+
 ## conformance script (12 Dec 2026, not a default)
 - Finding (grader output of runs e1-e5, frame task): no item passes every hard rule family; the failures are design
   rules the harness verifier did not test (an activity earlier than its minimum age, an item not in the input

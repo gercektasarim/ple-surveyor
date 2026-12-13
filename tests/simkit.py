@@ -310,6 +310,17 @@ class Script:
         return "", ("bash", {"command": f"mkdir -p output && printf '{TBD_CSV}' > output/results.csv && printf"
                                         f" '{MEMO}\\n' > output/memo.md  # python"})
       return "Summary: wrote output/results.csv and output/memo.md.", None
+    if WORKER == "ifcfail":  # a script that fails on an IFC attribute name, once
+      self.n["ifc_note"] += "From the IFC schema installed here" in last
+      self.n["runs"] += 1
+      if self.n["runs"] == 1:
+        err = "ifcopenshell: entity instance of type 'IFC4.IfcExtrudedAreaSolid' doesn't have the following attributes: Profile."
+        return "", ("bash", {"command": f'python3 -c "raise ValueError(\\"{err}\\")"'})
+      if not self.n["wrote"]:
+        self.n["wrote"] += 1
+        return "", ("bash", {"command": f"mkdir -p output && printf '{GOOD_CSV}' > output/results.csv && printf"
+                                        f" '{MEMO}\\n' > output/memo.md"})
+      return "Summary: wrote output/results.csv and output/memo.md.", None
     if WORKER == "crasher":  # the same script error again and again
       self.n["redirected"] += "Python error" in last
       self.n["runs"] += 1

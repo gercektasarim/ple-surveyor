@@ -305,6 +305,9 @@ SCRIPT_FAILS = 2
 # 'early' (needs 'guard'): after a script run that changed a deliverable the file checks run at once and their
 # errors are added to the tool result, at most this many times (the gate otherwise reports them only at the end)
 EARLY_NOTES = int(os.environ.get("EARLY_NOTES", "6"))
+IFC_HINTS = int(os.environ.get("IFC_HINTS", "8"))  # 'ifc': schema notes after a failed script, per agent
+# ifcopenshell errors that name an entity: unknown attribute, missing attribute, wrong value type, unknown entity
+IFC_ERROR_RE = re.compile(r"(?:entity instance of type|for entity|Entity with name) '((?:IFC\w+\.)?Ifc\w+)'")
 # argument names some models use for write_file's path
 PATH_ALIASES = ("file_path", "filepath", "filename", "file_name", "file", "target_file")
 # 'autopath': text sent to write_file without a path goes to the one missing deliverable of its kind, and a script
@@ -1358,6 +1361,8 @@ class Agent:
     self.script_fails = 0  # guard: script runs in a row that ended in a Python error
     self.hollow_seen: set[str] = set()  # guard: header-only tables already pointed out
     self.early = False  # set for the worker when 'early' is on: file checks after a script run
+    self.ifc = False  # set for the worker when 'ifc' is on: schema notes after a failed IFC script
+    self.ifc_hints = 0
     self.early_prints: dict[str, str] = {}  # early: the deliverables as last checked
     self.early_seen: set[str] | None = None  # early: the errors last shown
     self.early_notes = 0
@@ -1526,6 +1531,9 @@ class Agent:
       return ""
     if "Traceback (most recent call last)" in result or "SyntaxError:" in result:
       self.script_fails += 1
+      hint = await self.ifc_hint(result)
+      if hint:
+        return hint
       if self.script_fails < SCRIPT_FAILS or self.script_fails % SCRIPT_FAILS:
         return ""
       await metric(self.session, phase="guard_script", fails=self.script_fails, calls=self.calls)
@@ -1542,6 +1550,27 @@ class Agent:
     await metric(self.session, phase="guard_hollow", files=len(hollow), calls=self.calls)
     return (f"\n\n[These deliverables now hold only a header row, no data: {', '.join(hollow[:8])}. The script ran but"
             " produced nothing: print the number of rows at each step, find where they are lost, and fix it.]") + early
+
+  async def ifc_hint(self, result: str) -> str:
+    """'ifc': a script failed on an IFC entity or attribute name: add that entity's attributes as the installed
+    schema has them (no model call)."""
+    if not self.ifc or self.ifc_hints >= IFC_HINTS or not self.ws.tools_path or "ifcopenshell" not in result:
+      return ""
+    tail = result[-3000:]
+    names = [n.split(".")[-1] for n in IFC_ERROR_RE.findall(tail)]
+    names = [n for i, n in enumerate(names) if n not in names[:i]][:4]
+    if not names:
+      return ""
+    self.ifc_hints += 1
+    listed = clip(await self.ws.run_tools("ifcattrs", *names, timeout=60), 2500)
+    await metric(self.session, phase="ifc_hint", entities=len(names), calls=self.calls)
+    more = ""
+    if "AGGREGATE OF DOUBLE" in tail:
+      more = " Coordinates and direction ratios are floats: (0.0, 0.0, 1.0), not (0, 0, 1)."
+    return ("\n\n[From the IFC schema installed here (attributes in positional order):\n" + listed + "\n"
+            "Use exactly these names." + more + " A tested script that builds the spatial structure and elements with"
+            f" solid geometry and placement: python3 -I {self.ws.tools_path} ifcrecipe. Start from it instead of"
+            " trying entities one at a time.]")
 
   async def early_check(self) -> str:
     """'early': when a script run changed a deliverable, run the file checks now and report new errors."""
@@ -2525,6 +2554,7 @@ async def solve(session: taskbridge.Session) -> str:
     worker.guard_stop = GUARD_STOP
     worker.guard = True
     worker.early = "early" in PHASES
+    worker.ifc = "ifc" in PHASES
     worker.draft = "draft" in PHASES
   if "guard" in PHASES or "autopack" in PHASES:
     await ws.fingerprint_targets()

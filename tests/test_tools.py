@@ -395,3 +395,21 @@ def test_register_report_counts_listed_requirements_without_a_row(ws):
   (out / "register.csv").write_text("req_id,document,clause,requirement,value\nR1,XYZ-12,Section 3.3,completion,250\n")
   reg = json.loads(tool("register", out / "register.csv", home=ws["home"]))["registers"][0]
   assert reg["listed"] == 2 and reg["unfiled"] == 1 and "load limit" in reg["unfiled_rows"][0]
+
+
+@pytest.mark.feature("gate")
+def test_ifc_recipe_runs_and_where_rules_are_reported(tmp_path):
+  pytest.importorskip("ifcopenshell")
+  pytest.importorskip("numpy")
+  import ifcopenshell
+  recipe = tool("ifcrecipe")
+  (tmp_path / "recipe.py").write_text(recipe)
+  done = subprocess.run([sys.executable, "recipe.py"], cwd=tmp_path, capture_output=True, text=True, timeout=300)
+  assert done.returncode == 0 and done.stdout.startswith("0 violations"), done.stdout + done.stderr
+  f = ifcopenshell.open(str(tmp_path / "model.ifc"))
+  f.create_entity("IfcBuildingElementProxy", GlobalId=ifcopenshell.guid.new())
+  f.write(str(tmp_path / "bad.ifc"))
+  out = tool("check", str(tmp_path / "bad.ifc"))
+  assert "HasObjectName" in out and "ifcrecipe" in out
+  attrs = tool("ifcattrs", "IfcExtrudedAreaSolid", "IfcRectangularProfileDef")
+  assert "SweptArea" in attrs and "IfcRectangleProfileDef" in attrs
