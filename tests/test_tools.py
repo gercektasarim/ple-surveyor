@@ -413,3 +413,42 @@ def test_ifc_recipe_runs_and_where_rules_are_reported(tmp_path):
   assert "HasObjectName" in out and "ifcrecipe" in out
   attrs = tool("ifcattrs", "IfcExtrudedAreaSolid", "IfcRectangularProfileDef")
   assert "SweptArea" in attrs and "IfcRectangleProfileDef" in attrs
+
+
+@pytest.mark.feature("checks")
+def test_check_compares_json_and_dxf_with_the_shipped_templates(ws):
+  work = ws["work"]
+  (work / "templates").mkdir()
+  (work / "out").mkdir()
+  (work / "templates" / "design_record.json").write_text(
+      json.dumps({"sfrs": "<x>", "basis": {"sds": None, "R": None}, "zones": [{"id": "", "gage": None}]}))
+  (work / "out" / "design_record.json").write_text(json.dumps({"system": "A", "basis": {"sds": 1.0}, "zones": [{"id": "Z1"}]}))
+  layer = "0\nLAYER\n2\n{}\n70\n0\n"
+  head = "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n"
+  tail = "0\nENDTAB\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nLINE\n8\nS-DECK\n0\nENDSEC\n0\nEOF\n"
+  (work / "templates" / "plan_template.dxf").write_text(head + layer.format("S-DECK") + layer.format("S-CHORD") + tail)
+  (work / "out" / "plan.dxf").write_text(head + layer.format("S-DECK") + tail)
+  out = tool("check", work / "out" / "design_record.json", work / "out" / "plan.dxf", "--roots", work, home=ws["home"])
+  assert "keys of the template" in out and "sfrs, basis.R, zones[].gage" in out
+  assert "layers of the template" in out and "S-CHORD" in out
+  (work / "out" / "design_record.json").write_text(
+      json.dumps({"sfrs": "A", "basis": {"sds": 1.0, "R": 5}, "zones": [{"id": "Z1", "gage": 20}], "extra": 1}))
+  out = tool("check", work / "out" / "design_record.json", "--roots", work, home=ws["home"])
+  assert "keys of the template" not in out and "compared with the template" in out
+
+
+@pytest.mark.feature("checks")
+def test_check_ifc_text_scan_reports_step_syntax_and_accepts_a_model_of_buildings(ws):
+  p = ws["work"] / "site.ifc"
+  good = ("ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCPROJECT('2O2Fr$t4X7Zf8NOew3FLOH',$,'P',$,$,$,$,$,$);\n"
+          "#2=IFCBUILDING('2O2Fr$t4X7Zf8NOew3FLOI',$,'B1',$,$,$,$,$,$,$,$,$);\nENDSEC;\nEND-ISO-10303-21;\n")
+  p.write_text(good)
+  out = tool("check", p, home=ws["home"])
+  if "ifcopenshell is not installed" not in out:  # the library is there: the text scan is not used
+    return
+  assert "0 errors" in out and "1 IfcBuilding" in out
+  p.write_text(good.replace("#2=IFCBUILDING(", "#3=IFCPROPERTYSINGLEVALUE('n',$,'IfcLabel('x')',$);\n#4=IFCSIUNIT(*,'.LENGTHUNIT.',$,'.METRE.');\n"
+                                               "#5=IFCCARTESIANPOINTLIST2D(((#130,#18)));\n#2=IFCBUILDING("))
+  out = tool("check", p, home=ws["home"])
+  assert "typed values are written as quoted text" in out and "enumeration values are quoted" in out
+  assert "not defined (#18, #130)" in out and "drops every entity after it" in out

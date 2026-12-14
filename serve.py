@@ -250,6 +250,7 @@ REGISTER_DESC_RE = re.compile(r"\bregister\b(?=.{0,400}?\brequirements?\b)(?=.{0
 REGISTER_SHARE = float(os.environ.get("REGISTER_SHARE", "0.25"))
 REGISTER_MIN_ROWS = 8
 REGISTER_LIST_MIN = 20
+REGISTER_MAX_FLOOR = 20  # the gate never asks for more register rows than this
 
 
 def asks_register(text: str) -> bool:
@@ -1121,14 +1122,17 @@ class Workspace:
     reg = max(regs, key=lambda x: x["rows"])
     listed = reg.get("listed", 0)
     floor = max(REGISTER_MIN_ROWS, int(listed * REGISTER_SHARE)) if listed >= REGISTER_LIST_MIN else REGISTER_MIN_ROWS
+    floor = min(floor, REGISTER_MAX_FLOOR)  # the list is a reading aid of uneven quality, not the target size
     if reg["rows"] >= floor:
       return ""
     more = ""
     if listed:
       more = (f" The requirement list read from the governing documents (requirements.csv beside the harness tools) has"
-              f" {listed} rows and {reg.get('unfiled', 0)} have no register row. Go through it row by row: add every"
-              " requirement that applies and that the design satisfies, with its document, clause and value; leave"
-              " out what does not apply. First rows without an entry: " + " | ".join(reg.get("unfiled_rows", [])[:12]))
+              f" {listed} rows and {reg.get('unfiled', 0)} have no register row. Use it to find what you missed: add"
+              " the requirements your design actually applied, each with the document and clause as the source"
+              " document writes them and the value you used. Do not copy the list into the register: a row the design"
+              " did not use counts against it, and the design itself must not be changed for this. First rows without"
+              " an entry: " + " | ".join(reg.get("unfiled_rows", [])[:12]))
     return (f"{reg['path']}: the requirement register has {reg['rows']} rows; a register this short misses most of what"
             " applies and the register is graded as strictly as the design." + more)
 

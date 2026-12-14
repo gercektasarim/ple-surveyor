@@ -429,6 +429,10 @@ def deliverables(text_path: str) -> str:
       rows.append(f"FILE {p}  ({human(os.path.getsize(p))})")
     else:
       rows.append(f"MISSING {p}")
+  try:  # templates the task ships: their structure is the contract of the deliverable
+    rows.extend(template_notes([os.getcwd()]))
+  except Exception:  # pylint: disable=broad-except
+    pass
   return "\n".join(rows) or "no output paths found in the text"
 
 
@@ -989,8 +993,16 @@ def check_ifc(path: str, r: dict) -> None:
     products = [e for e in f.by_type("IfcProduct") if not any(e.is_a(t) for t in spatial)]
     bare = [e for e in products if getattr(e, "Representation", None) is None]
     r["info"].append(f"IFC {f.schema}: {len(products)} products")
-    if not products:
-      r["errors"].append("no building elements (IfcProduct) in the model")
+    if not products and not f.by_type("IfcBuilding"):  # a site model may hold buildings and no elements
+      r["errors"].append("the model has no IfcBuilding and no elements (IfcProduct)")
+    unit_mismatch(f, r)
+    text = open(path, errors="replace").read(50_000_000)
+    written = len(set(re.findall(r"(?m)^\s*#(\d+)\s*=", text.split("DATA;", 1)[-1])))
+    read = sum(1 for _ in f)
+    if read < written:  # the parser stops at a malformed line and drops the rest without an error
+      r["errors"].append(f"the IFC parser read {read} of the {written} instances in the file: it stopped at a"
+                         " malformed line and everything after it is lost")
+      step_lint(text, r)
     if bare:
       r["errors"].append(f"{len(bare)} of {len(products)} products have no geometric Representation (e.g. "
                          + ", ".join(f"{e.is_a()} {getattr(e, 'Name', '') or '#' + str(e.id())}" for e in bare[:5])
@@ -1002,14 +1014,20 @@ def check_ifc(path: str, r: dict) -> None:
     pass
   except Exception as exc:  # pylint: disable=broad-except
     r["errors"].append(f"does not open with ifcopenshell: {type(exc).__name__}: {exc}"[:300])
+    try:
+      step_lint(open(path, errors="replace").read(50_000_000), r)
+    except OSError:
+      pass
     return
   text = open(path, errors="replace").read()
   if "ISO-10303-21" not in text[:200]:
     r["errors"].append("not a STEP/IFC file (no ISO-10303-21 header)")
     return
+  step_lint(text, r)
   n, bare = 0, []
-  for m in re.finditer(r"#(\d+)\s*=\s*([A-Z0-9_]+)\((.*?)\);", text, re.S):
-    if m.group(2) in PRODUCT_TYPES:
+  buildings = len(re.findall(r"=\s*IFCBUILDING\s*\(", text, re.I))
+  for m in re.finditer(r"#(\d+)\s*=\s*([A-Za-z0-9_]+)\((.*?)\);", text, re.S):
+    if m.group(2).upper() in PRODUCT_TYPES:
       n += 1
       a = step_args(m.group(3))
       if len(a) > 6 and a[6] in ("$", "*", ""):
@@ -1023,11 +1041,78 @@ def check_ifc(path: str, r: dict) -> None:
     r["errors"].append(f"{noid} entities with $ as first attribute (an IfcRoot entity without GlobalId is a schema"
                        " violation; create elements with ifcopenshell.api root.create_entity or pass"
                        " GlobalId=ifcopenshell.guid.new())")
-  r["info"].append(f"{n} building elements (text scan)")
-  if n == 0:
-    r["errors"].append("no building elements in the model")
+  r["info"].append(f"{n} elements, {buildings} IfcBuilding (text scan; ifcopenshell is not installed here)")
+  if n == 0 and buildings == 0:
+    r["errors"].append("the model has no IFCBUILDING and no elements")
   if bare:
     r["errors"].append(f"{len(bare)} of {n} elements have no geometric Representation ($): {', '.join(bare[:5])}")
+
+
+def step_lint(text: str, r: dict) -> None:
+  """Syntax of a hand-written STEP file (ISO 10303-21), for containers without an IFC library: the faults a parser
+  rejects or silently drops."""
+  body = text.split("DATA;", 1)[-1]
+  defined = set(re.findall(r"(?m)^\s*#(\d+)\s*=", body))
+  lower = sorted(set(re.findall(r"(?m)^\s*#\d+\s*=\s*([A-Za-z0-9_]*[a-z][A-Za-z0-9_]*)\s*\(", body)))
+  if lower:
+    r["warnings"].append(f"{len(lower)} entity names are not upper case ({', '.join(lower[:4])}): a STEP file"
+                         " writes IFCSITE(, IFCBUILDING(")
+  quoted = re.findall(r"'\.[A-Z_0-9]+\.'", body)
+  if quoted:
+    r["errors"].append(f"{len(quoted)} enumeration values are quoted ({', '.join(sorted(set(quoted))[:3])}): write"
+                       " .AREA. and .METRE. without quotes")
+  typed = re.findall(r"'Ifc[A-Za-z]+\(", body)
+  if typed:
+    r["errors"].append(f"{len(typed)} typed values are written as quoted text ({typed[0]}...): write IFCLABEL('text'),"
+                       " IFCREAL(1.5), IFCINTEGER(2) with no outer quotes")
+  bare = re.sub(r"'(?:[^']|'')*'", "''", body)  # strings removed: what is left are numbers, enums and references
+  refs = set(re.findall(r"#(\d+)", bare))
+  undefined = sorted(refs - defined, key=int)
+  if undefined:
+    r["errors"].append(f"{len(undefined)} references to instances that are not defined (#{', #'.join(undefined[:6])});"
+                       " a coordinate is a number (0.0), a reference is #id of a line that exists")
+  if bare.count("(") != bare.count(")"):
+    r["errors"].append(f"unbalanced parentheses in the DATA section ({bare.count('(')} opened, {bare.count(')')}"
+                       " closed), often a string with an unescaped quote: double it ('')")
+  if "END-ISO-10303-21;" not in text:
+    r["errors"].append("the file does not end with ENDSEC; END-ISO-10303-21;")
+  if any("quoted" in e or "not defined" in e or "unbalanced" in e for e in r["errors"]):
+    r["errors"].append("a parser stops at the first malformed line and drops every entity after it without an error."
+                       " Write each line the way a valid IFC file in the workspace is written (open one with"
+                       " read_file and copy its syntax exactly)")
+
+
+def unit_mismatch(f, r: dict) -> None:
+  """Solids a thousand times larger than the span of their placements (or the reverse): millimetres in one,
+  metres in the other."""
+  try:
+    import ifcopenshell.util.placement as placement  # type: ignore
+    import ifcopenshell.util.unit as unit  # type: ignore
+
+    scale = unit.calculate_unit_scale(f)
+    dims = [float(getattr(x, a)) for x in f.by_type("IfcExtrudedAreaSolid") for a in ("Depth",) if getattr(x, a, None)]
+    dims += [float(v) for x in f.by_type("IfcRectangleProfileDef") for v in (x.XDim, x.YDim) if v]
+    pts = [placement.get_local_placement(e.ObjectPlacement)[:3, 3] for e in f.by_type("IfcProduct")[:5000]
+           if getattr(e, "ObjectPlacement", None)]
+    if not dims or len(pts) < 2:
+      return
+    span = max(max(p[i] for p in pts) - min(p[i] for p in pts) for i in range(3)) * scale
+    big = max(dims) * scale
+    has_unit = any(u.is_a("IfcSIUnit") and u.UnitType == "LENGTHUNIT" for u in f.by_type("IfcSIUnit"))
+    note = ("" if has_unit else " The model assigns no length unit, so every length is read as metres"
+            " (ifcopenshell.api unit.assign_unit sets millimetres).")
+    if big > 1000 and big > 20 * max(span, 1.0):
+      r["errors"].append(f"unit mismatch: the largest solid is {big:,.0f} m long while the element placements span"
+                         f" {span:,.1f} m. Solid sizes and placements are in different units." + note
+                         + " Profile sizes and extrusion depths are in project units; a placement matrix passed to"
+                           " geometry.edit_object_placement is in metres unless is_si=False")
+    elif span > 20000 and big < span / 500:
+      r["errors"].append(f"unit mismatch: the element placements span {span:,.0f} m while the largest solid is"
+                         f" {big:,.1f} m. Placements and solid sizes are in different units." + note)
+    elif not has_unit:
+      r["warnings"].append("no length unit assigned (IfcUnitAssignment): lengths are read as metres")
+  except Exception:  # pylint: disable=broad-except
+    return
 
 
 def mandatory_attributes(schema: str, entity: str, limit: int = 8) -> list:
@@ -1497,6 +1582,120 @@ def against_template(r: dict, templates: list[dict]) -> None:
                        " one with the task's records; if a sheet truly has none, say why in the report")
 
 
+def stem_key(path: str) -> str:
+  stem = os.path.splitext(os.path.basename(path))[0].lower()
+  return re.sub(r"[^a-z0-9]", "", stem.replace("template", ""))
+
+
+def named_templates(roots: list[str], skip: list[str]) -> list[str]:
+  """Input files the task ships as templates (.json, .dxf, .csv, .xlsx under a path that says 'template')."""
+  out = []
+  skip_real = [os.path.realpath(x) for x in skip]
+  for root in roots:
+    for dirpath, dirnames, filenames in os.walk(root):
+      dirnames[:] = [d for d in dirnames if d not in NOISE_DIRS and d not in ("output", "outputs", "submission")]
+      for f in sorted(filenames):
+        p = os.path.join(dirpath, f)
+        real = os.path.realpath(p)
+        if "template" not in p[len(root):].lower() or not f.lower().endswith((".json", ".dxf", ".csv", ".xlsx", ".xlsm")):
+          continue
+        if any(real == x or real.startswith(x + os.sep) for x in skip_real) or len(out) >= 40:
+          continue
+        out.append(p)
+  return out
+
+
+def template_for(path: str, templates: list[str]) -> str:
+  ext, key = os.path.splitext(path)[1].lower(), stem_key(path)
+  for t in templates:
+    tk = stem_key(t)
+    if os.path.splitext(t)[1].lower() == ext and key and tk and (key == tk or (min(len(key), len(tk)) >= 6
+                                                                               and (key in tk or tk in key))):
+      return t
+  return ""
+
+
+def json_keys(node, prefix: str = "", depth: int = 0) -> list:
+  """Key paths of a JSON value: a.b for objects, a[].b for the objects of a list (first element), three levels."""
+  out = []
+  if isinstance(node, dict):
+    for k, v in node.items():
+      out.append(prefix + str(k))
+      if depth < 2:
+        out.extend(json_keys(v, prefix + str(k) + ".", depth + 1))
+  elif isinstance(node, list) and node and isinstance(node[0], dict) and prefix:
+    out.extend(json_keys(node[0], prefix[:-1] + "[].", depth))
+  return out
+
+
+def dxf_layers(path: str) -> list:
+  text = open(path, errors="replace").read(20_000_000)
+  i = text.find("\nLAYER")
+  names = re.findall(r"AcDbLayerTableRecord\s*\n\s*2\s*\n([^\r\n]+)", text)
+  if not names and i >= 0:
+    table = text[i:text.find("ENDTAB", i) if "ENDTAB" in text[i:] else i + 200_000]
+    names = re.findall(r"\n\s*0\s*\r?\nLAYER\s*\r?\n(?:\s*\d+\s*\r?\n[^\r\n]*\r?\n)*?\s*2\s*\r?\n([^\r\n]+)", table)
+  return [n.strip() for n in names if n.strip() and n.strip() != "0"]
+
+
+def against_named_template(path: str, r: dict, templates: list[str]) -> None:
+  """A delivered .json, .dxf or .csv against the shipped template of the same name: keys, layers, header columns."""
+  t = template_for(path, templates)
+  if not t:
+    return
+  ext, name = os.path.splitext(path)[1].lower(), os.path.basename(t)
+  try:
+    if ext == ".json":
+      want, have = json_keys(json.load(open(t, errors="replace"))), None
+      have = set(json_keys(json.load(open(path, errors="replace"))))
+      lost = [k for k in want if k not in have and not any(k.startswith(x + ".") or k.startswith(x + "[].")
+                                                           for x in want if x not in have and x != k)]
+      if lost:
+        r["errors"].append(f"keys of the template {t} are missing: {', '.join(lost[:14])}"
+                           + (f" (+{len(lost) - 14} more)" if len(lost) > 14 else "")
+                           + ". A reader of this file looks the values up under exactly these keys: keep the template's"
+                             " structure and put your values in it")
+    elif ext == ".dxf":
+      want, have = dxf_layers(t), {x.lower() for x in dxf_layers(path)}
+      lost = [x for x in want if x.lower() not in have]
+      if lost:
+        r["errors"].append(f"layers of the template {t} are missing: {', '.join(lost[:14])}. Draw on the template's"
+                           " layer names exactly")
+    elif ext == ".csv":
+      import csv
+
+      want = next(csv.reader(open(t, errors="replace", newline="")), [])
+      have = [c.strip().lower() for c in next(csv.reader(open(path, errors="replace", newline="")), [])]
+      lost = [c for c in want if c.strip() and c.strip().lower() not in have]
+      if lost:
+        r["errors"].append(f"header columns of the template {t} are missing from row 1: {', '.join(lost[:14])}")
+    r["info"].append(f"compared with the template {name}")
+  except Exception:  # pylint: disable=broad-except
+    return
+
+
+def template_notes(roots: list[str]) -> list[str]:
+  """One line per shipped template, for the survey: what must be kept."""
+  rows = []
+  for t in named_templates(roots, [])[:12]:
+    ext, what = os.path.splitext(t)[1].lower(), ""
+    try:
+      if ext == ".json":
+        what = "keys: " + ", ".join(k for k in json_keys(json.load(open(t, errors="replace"))) if "." not in k)[:300]
+      elif ext == ".dxf":
+        what = "layers: " + ", ".join(dxf_layers(t))[:300]
+      elif ext == ".csv":
+        what = "columns: " + open(t, errors="replace").readline().strip()[:300]
+      else:
+        r = {"errors": [], "warnings": [], "info": []}
+        check_xlsx(t, r)
+        what = "sheets: " + "; ".join(f"{n} [{', '.join(v['header'][:12])}]" for n, v in (r.get("sheets") or {}).items())[:500]
+    except Exception:  # pylint: disable=broad-except
+      what = ""
+    rows.append(f"TEMPLATE {t}  ({what})" if what else f"TEMPLATE {t}")
+  return rows
+
+
 def stale_members(zip_path: str, members: list) -> list[str]:
   """Members of an archive for which a file of the same name, written after the archive and different in size or
   content, lies next to it (in the archive's folder or its parent)."""
@@ -1550,6 +1749,15 @@ def check_paths(paths: list[str], roots: list[str]) -> dict:
       templates.extend(template_sheets(roots, paths) if roots else [])
     return templates
 
+  named: list = []
+  named_loaded = [False]
+
+  def get_named():
+    if not named_loaded[0]:
+      named_loaded[0] = True
+      named.extend(named_templates(roots, paths) if roots else [])
+    return named
+
   def one(path, label, inputs, skip):
     r = {"path": label, "errors": [], "warnings": [], "info": []}
     if not os.path.exists(path):
@@ -1569,6 +1777,8 @@ def check_paths(paths: list[str], roots: list[str]) -> dict:
     check_file(path, r)
     if r.get("sheets"):
       against_template(r, get_templates())
+    if roots and path.lower().endswith((".json", ".dxf", ".csv")) and not r["errors"]:
+      against_named_template(path, r, get_named())
     if path.endswith(".py") and "!" not in label and not r["errors"]:
       import_check(path, r)
       if not r["errors"] and RUN_PY and is_generator(path):

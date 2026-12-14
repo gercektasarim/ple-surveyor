@@ -4,6 +4,28 @@ Every change that alters behaviour is measured before it becomes a default (anal
 `submission.yaml` change only with a decision recorded in analysis/benchmark_history.md (a gate ACCEPT, or
 an explicit user decision stating the gate result).
 
+## Scan of every failing task (14 Dec 2026)
+- Scan: grader output of our own runs for all 17 tasks (f1, f3, e4-e8a). Three causes that a file check can catch:
+  1. Templates not followed (7 tasks ship templates). seismic: `design_record.json` without the template's keys, the
+     grader could not read it (twice); eor and foundation: "header row not found". The check compared workbooks only.
+  2. A container with no IFC library (site model): the worker wrote the STEP text by hand with quoted enumerations,
+     quoted typed values and references to undefined instances; a parser stops at the first such line and drops the
+     rest, so the grader found no IfcBuilding. Our text scan reported "no building elements" instead, which was wrong
+     (the model is made of buildings) and sent the worker in circles for three gate rounds.
+  3. Unit mismatch (data-hall e7): no length unit assigned, solid sizes in millimetres read as metres, placements in
+     metres: solids 1000 times too long, 54 216 clashes.
+- File check: a delivered .json, .dxf or .csv is compared with the shipped template of the same name (key paths,
+  layer names, header columns); the survey lists every template with its keys, layers or sheets (TEMPLATE lines).
+- IFC without a library: STEP syntax check (quoted enumerations, quoted typed values, undefined references,
+  unbalanced parentheses, missing end line; mixed-case names as a warning). A model with IfcBuilding and no
+  elements is no longer an error, with or without the library.
+- IFC with the library: unit-mismatch error when the largest solid is over 1 km and 20 times the span of the
+  placements (or the reverse); warning when no length unit is assigned.
+- Register gate: the floor is capped at 20 rows and the note says not to copy the requirement list (run e6, mv: a
+  237-row copy of the list, hard recall 0, design score down).
+- Not addressed (design quality, not format): hard rule families failing in frame, mv, wind, roof, lv, cooling,
+  division-26; routing clashes in data-hall.
+
 ## IFC where rules and schema notes (13 Dec 2026, not a default)
 - Finding (run e6, data-hall): the early file check cut the schema violations of the delivered model from 518 to 39,
   but the 39 left were EXPRESS where rules (a proxy element without Name), which the file check did not run
