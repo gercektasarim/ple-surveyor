@@ -421,15 +421,16 @@ def test_check_compares_json_and_dxf_with_the_shipped_templates(ws):
   (work / "templates").mkdir()
   (work / "out").mkdir()
   (work / "templates" / "design_record.json").write_text(
-      json.dumps({"sfrs": "<x>", "basis": {"sds": None, "R": None}, "zones": [{"id": "", "gage": None}]}))
-  (work / "out" / "design_record.json").write_text(json.dumps({"system": "A", "basis": {"sds": 1.0}, "zones": [{"id": "Z1"}]}))
+      json.dumps({"sfrs": "<x>", "basis": {"sds": None, "R": None}, "zones": [{"id": "", "gage": None}],
+                  "reported": {"<case id>": None}}))
+  (work / "out" / "design_record.json").write_text(json.dumps({"system": "A", "basis": {"sds": 1.0}, "zones": [{"id": "Z1"}], "reported": {"C1": 2}}))
   layer = "0\nLAYER\n2\n{}\n70\n0\n"
   head = "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n"
   tail = "0\nENDTAB\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nLINE\n8\nS-DECK\n0\nENDSEC\n0\nEOF\n"
   (work / "templates" / "plan_template.dxf").write_text(head + layer.format("S-DECK") + layer.format("S-CHORD") + tail)
   (work / "out" / "plan.dxf").write_text(head + layer.format("S-DECK") + tail)
   out = tool("check", work / "out" / "design_record.json", work / "out" / "plan.dxf", "--roots", work, home=ws["home"])
-  assert "keys of the template" in out and "sfrs, basis.R, zones[].gage" in out
+  assert "keys of the template" in out and "sfrs, basis.R, zones[].gage." in out + "." and "case id" not in out
   assert "layers of the template" in out and "S-CHORD" in out
   (work / "out" / "design_record.json").write_text(
       json.dumps({"sfrs": "A", "basis": {"sds": 1.0, "R": 5}, "zones": [{"id": "Z1", "gage": 20}], "extra": 1}))

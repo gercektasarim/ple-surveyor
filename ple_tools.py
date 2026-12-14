@@ -1620,6 +1620,8 @@ def json_keys(node, prefix: str = "", depth: int = 0) -> list:
   out = []
   if isinstance(node, dict):
     for k, v in node.items():
+      if re.search(r"[<>{}]|\.\.\.", str(k)):  # a placeholder key (<case id>): stands for the task's own keys
+        continue
       out.append(prefix + str(k))
       if depth < 2:
         out.extend(json_keys(v, prefix + str(k) + ".", depth + 1))
