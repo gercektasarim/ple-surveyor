@@ -430,10 +430,11 @@ def test_check_compares_json_and_dxf_with_the_shipped_templates(ws):
   (work / "templates" / "plan_template.dxf").write_text(head + layer.format("S-DECK") + layer.format("S-CHORD") + tail)
   (work / "out" / "plan.dxf").write_text(head + layer.format("S-DECK") + tail)
   out = tool("check", work / "out" / "design_record.json", work / "out" / "plan.dxf", "--roots", work, home=ws["home"])
-  assert "keys of the template" in out and "sfrs, basis.R, zones[].gage." in out + "." and "case id" not in out
+  assert "keys of the template" in out and "sfrs, basis.R, zones[].gage" in out and "case id" not in out
   assert "layers of the template" in out and "S-CHORD" in out
   (work / "out" / "design_record.json").write_text(
-      json.dumps({"sfrs": "A", "basis": {"sds": 1.0, "R": 5}, "zones": [{"id": "Z1", "gage": 20}], "extra": 1}))
+      json.dumps({"sfrs": "A", "basis": {"sds": 1.0, "R": 5}, "zones": [{"id": "Z1", "gage": 20}], "extra": 1,
+                  "reported": {"C1": 2}}))
   out = tool("check", work / "out" / "design_record.json", "--roots", work, home=ws["home"])
   assert "keys of the template" not in out and "compared with the template" in out
 
