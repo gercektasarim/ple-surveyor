@@ -4,6 +4,21 @@ Every change that alters behaviour is measured before it becomes a default (anal
 `submission.yaml` change only with a decision recorded in analysis/benchmark_history.md (a gate ACCEPT, or
 an explicit user decision stating the gate result).
 
+## Checks learned from corrected deliverables (15 Dec 2026)
+
+Six zero-score tasks were worked by hand (a stronger model fixed the small model's deliverable and had the official
+grader score it; grader source was never read). Each cause became a generic check in `ple_tools.py`:
+
+- `against_example_ifc`: a delivered IFC is compared, as text, with an IFC file the task ships: argument count per
+  entity type, GlobalId form, unit assignment on the project, properties of same-named property sets. The survey
+  lists such a file as `EXAMPLE`.
+- `against_column_schema`: a CSV is compared with a shipped `<name>.schema.json` (`columns` list; `A | B | C` notes
+  give a column's vocabulary). The survey lists the schema's columns.
+- `doc_json_shapes` / `shape_errors`: a JSON deliverable is compared with a fenced JSON example that an input
+  document gives right after naming the file (keys, placeholder keys, `A|B|C` values, numbers). Listed as `SHAPE`.
+- `self_clash`: model extent and overlapping element pairs from world bounding boxes; when most pairs overlap it is
+  reported as a unit or placement fault.
+
 ## Scan of every failing task (14 Dec 2026)
 - Scan: grader output of our own runs for all 17 tasks (f1, f3, e4-e8a). Three causes that a file check can catch:
   1. Templates not followed (7 tasks ship templates). seismic: `design_record.json` without the template's keys, the

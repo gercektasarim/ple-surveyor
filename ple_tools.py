@@ -996,6 +996,7 @@ def check_ifc(path: str, r: dict) -> None:
     if not products and not f.by_type("IfcBuilding"):  # a site model may hold buildings and no elements
       r["errors"].append("the model has no IfcBuilding and no elements (IfcProduct)")
     unit_mismatch(f, r)
+    self_clash(f, r)
     text = open(path, errors="replace").read(50_000_000)
     written = len(set(re.findall(r"(?m)^\s*#(\d+)\s*=", text.split("DATA;", 1)[-1])))
     read = sum(1 for _ in f)
@@ -1082,6 +1083,105 @@ def step_lint(text: str, r: dict) -> None:
                        " read_file and copy its syntax exactly)")
 
 
+def step_entities(text: str) -> dict:
+  """{id: (TYPE, [arguments])} of a STEP file's DATA section; statements that do not parse are skipped."""
+  data = text.split("DATA;", 1)[-1].rsplit("ENDSEC;", 1)[0]
+  stmts, cur, inq = [], [], False
+  for ch in data:
+    cur.append(ch)
+    if ch == "'":
+      inq = not inq
+    elif ch == ";" and not inq:
+      stmts.append("".join(cur).strip()[:-1])
+      cur = []
+  out = {}
+  for st in stmts:
+    m = re.match(r"#(\d+)\s*=\s*([A-Za-z0-9_]+)\s*\((.*)\)\s*$", st, re.S)
+    if m:
+      out[int(m.group(1))] = (m.group(2).upper(), step_args(m.group(3)))
+  return out
+
+
+def example_ifcs(roots: list[str], skip: list[str]) -> list[str]:
+  """IFC files among the inputs (an example or reference model the task ships), examples first."""
+  out = []
+  skip_real = [os.path.realpath(x) for x in skip]
+  for root in roots:
+    for dirpath, dirnames, filenames in os.walk(root):
+      dirnames[:] = [d for d in dirnames if d not in NOISE_DIRS]
+      for f in sorted(filenames):
+        p = os.path.join(dirpath, f)
+        real = os.path.realpath(p)
+        if not f.lower().endswith(".ifc") or any(real == x or real.startswith(x + os.sep) for x in skip_real):
+          continue
+        try:
+          if 200 < os.path.getsize(p) < 5_000_000:
+            out.append(p)
+        except OSError:
+          pass
+  out.sort(key=lambda p: (not re.search(r"example|sample|reference", p, re.I), len(p)))
+  return out[:4]
+
+
+def against_example_ifc(path: str, r: dict, examples: list[str]) -> None:
+  """A delivered IFC against the IFC files the task ships: argument counts per entity type, GlobalId form, units on
+  the project, and the properties of same-named property sets. Text only, so it works without an IFC library."""
+  try:
+    mine = step_entities(open(path, errors="replace").read(20_000_000))
+    refs = [(p, step_entities(open(p, errors="replace").read(20_000_000))) for p in examples]
+  except OSError:
+    return
+  refs = [(p, e) for p, e in refs if len(e) >= 10 and len({t for t, _ in e.values()} & {t for t, _ in mine.values()}) >= 1]
+  if not refs or not mine:
+    return
+  name = refs[0][0]
+  arity, guid_types, psets_ref = {}, set(), {}
+  for _, ents in refs:
+    for t, a in ents.values():
+      arity.setdefault(t, set()).add(len(a))
+      if a and re.match(r"^'[0-3][0-9A-Za-z_$]{21}'$", a[0]):
+        guid_types.add(t)
+      if t == "IFCPROPERTYSET" and len(a) > 4:
+        props = {ents[int(x)][1][0].strip("'") for x in re.findall(r"#(\d+)", a[4])
+                 if int(x) in ents and ents[int(x)][1]}
+        psets_ref.setdefault(a[2].strip("'"), set()).update(props)
+  wrong, unknown, guids = {}, {}, {}
+  for n, (t, a) in mine.items():
+    if t not in arity:
+      unknown.setdefault(t, n)
+    elif len(a) not in arity[t]:
+      wrong.setdefault(t, (n, len(a), sorted(arity[t])[0]))
+    elif t in guid_types and a and not re.match(r"^'[0-3][0-9A-Za-z_$]{21}'$", a[0]):
+      guids.setdefault(t, (n, a[0][:30]))
+  if wrong:
+    r["errors"].append(f"argument counts differ from {name}: " + "; ".join(
+        f"{t} (#{n}) has {have}, the example has {want}" for t, (n, have, want) in list(wrong.items())[:8])
+        + ". An entity takes every attribute of its type in order, $ for an empty one: copy the example's line for"
+          " each type and change the values")
+  if guids:
+    r["errors"].append("GlobalId is not a 22-character IFC id (first character 0-3, then letters, digits, _ or $): "
+                       + "; ".join(f"{t} #{n} {g}" for t, (n, g) in list(guids.items())[:5]))
+  if unknown:
+    r["warnings"].append(f"entity types that {os.path.basename(name)} does not use (check the spelling): "
+                         + ", ".join(list(unknown)[:10]))
+  proj = [a for t, a in mine.values() if t == "IFCPROJECT"]
+  ref_proj = [a for _, e in refs for t, a in e.values() if t == "IFCPROJECT"]
+  if proj and ref_proj and ref_proj[0] and ref_proj[0][-1].startswith("#") and (not proj[0] or not proj[0][-1].startswith("#")):
+    r["errors"].append("IFCPROJECT has no unit assignment (its last argument), the example has one: without it the"
+                       " model has no length unit")
+  lost = []
+  for t, a in mine.values():
+    if t == "IFCPROPERTYSET" and len(a) > 4 and a[2].strip("'") in psets_ref:
+      have = {mine[int(x)][1][0].strip("'") for x in re.findall(r"#(\d+)", a[4]) if int(x) in mine and mine[int(x)][1]}
+      miss = sorted(psets_ref[a[2].strip("'")] - have)
+      if miss and len(lost) < 4:
+        lost.append(f"{a[2]} lacks {', '.join(miss[:8])}")
+  if lost:
+    r["warnings"].append(f"property sets with fewer properties than the same set in {os.path.basename(name)}: "
+                         + "; ".join(lost))
+  r["info"].append(f"compared with {os.path.basename(name)}")
+
+
 def unit_mismatch(f, r: dict) -> None:
   """Solids a thousand times larger than the span of their placements (or the reverse): millimetres in one,
   metres in the other."""
@@ -1111,6 +1211,65 @@ def unit_mismatch(f, r: dict) -> None:
                          f" {big:,.1f} m. Placements and solid sizes are in different units." + note)
     elif not has_unit:
       r["warnings"].append("no length unit assigned (IfcUnitAssignment): lengths are read as metres")
+  except Exception:  # pylint: disable=broad-except
+    return
+
+
+CLASH_SKIP = ("IfcOpeningElement", "IfcSpatialElement", "IfcSpatialStructureElement", "IfcVirtualElement",
+              "IfcAnnotation", "IfcGrid")
+
+
+def self_clash(f, r: dict, tol: float = 0.002, limit: int = 1500) -> None:
+  """Model extent and overlapping elements from world bounding boxes (metres). Boxes that only touch are not
+  counted; an element and the element it is part of are not compared."""
+  try:
+    import numpy as np  # type: ignore
+    import ifcopenshell.geom  # type: ignore
+
+    settings = ifcopenshell.geom.settings()
+    settings.set("use-world-coords", True)
+    names, boxes, parents = [], [], []
+    for p in f.by_type("IfcProduct"):
+      if any(p.is_a(k) for k in CLASH_SKIP) or not getattr(p, "Representation", None):
+        continue
+      if len(boxes) >= limit:
+        break
+      try:
+        shape = ifcopenshell.geom.create_shape(settings, p)  # keep the shape alive while its vertices are read
+        v = np.array(shape.geometry.verts).reshape(-1, 3)
+      except Exception:  # pylint: disable=broad-except
+        continue
+      if not len(v):
+        continue
+      boxes.append(np.r_[v.min(0), v.max(0)])
+      names.append(f"{p.is_a()} {(p.Name or '')[:28]!r}")
+      parents.append({x.RelatingObject.id() for x in getattr(p, "Decomposes", []) or []} | {p.id()})
+    if len(boxes) < 2:
+      return
+    b = np.array(boxes)
+    lo, hi = b[:, :3], b[:, 3:]
+    size = hi.max(0) - lo.min(0)
+    r["info"].append(f"{len(b)} solids span {size[0]:.2f} x {size[1]:.2f} x {size[2]:.2f} m")
+    ov = np.minimum(hi[:, None, :], hi[None, :, :]) - np.maximum(lo[:, None, :], lo[None, :, :])
+    hit = np.triu((ov > tol).all(-1), 1)
+    pairs = [(int(i), int(j)) for i, j in zip(*np.nonzero(hit))]
+    pairs = [(i, j) for i, j in pairs if not (parents[i] & parents[j])]
+    if not pairs:
+      return
+    total = len(b) * (len(b) - 1) // 2
+    shown = "; ".join(f"{names[i]} x {names[j]} ({ov[i, j][0] * 1000:.0f}x{ov[i, j][1] * 1000:.0f}x{ov[i, j][2] * 1000:.0f} mm)"
+                      for i, j in pairs[:6])
+    if len(pairs) > 0.3 * total and len(b) >= 6:
+      r["errors"].append(f"{len(pairs)} of {total} element pairs occupy the same space: the solids are piled on one"
+                         f" spot (the whole model spans {size[0]:.2f} x {size[1]:.2f} x {size[2]:.2f} m). This is a"
+                         " unit or placement fault, not a routing one: point coordinates, profile sizes and depths"
+                         " written into the file are in the PROJECT length unit (millimetres in a millimetre model);"
+                         " only matrices passed to geometry.edit_object_placement are metres. First pairs: " + shown)
+    else:
+      r["warnings"].append(f"{len(pairs)} element pairs overlap by more than {tol * 1000:.0f} mm on all three axes"
+                           " (bounding boxes; touching faces are not counted). A clash check counts these: move one"
+                           " of each pair to a free level or offset, or shorten it at the crossing. First pairs: "
+                           + shown)
   except Exception:  # pylint: disable=broad-except
     return
 
@@ -1584,7 +1743,7 @@ def against_template(r: dict, templates: list[dict]) -> None:
 
 def stem_key(path: str) -> str:
   stem = os.path.splitext(os.path.basename(path))[0].lower()
-  return re.sub(r"[^a-z0-9]", "", stem.replace("template", ""))
+  return re.sub(r"[^a-z0-9]", "", stem.replace("template", "").replace(".schema", "").replace("_schema", ""))
 
 
 def named_templates(roots: list[str], skip: list[str]) -> list[str]:
@@ -1615,6 +1774,64 @@ def template_for(path: str, templates: list[str]) -> str:
   return ""
 
 
+def column_schema(path: str, templates: list[str]) -> tuple:
+  """(schema path, columns, {column: allowed values}) from a shipped JSON schema of a table deliverable: a .json
+  template of the same name with a "columns" list; a note written as 'A | B | C' gives a column's vocabulary."""
+  key = stem_key(path)
+  for t in templates:
+    if not t.lower().endswith(".json") or stem_key(t) != key:
+      continue
+    try:
+      doc = json.load(open(t, errors="replace"))
+    except (OSError, ValueError):
+      continue
+    cols = doc.get("columns") if isinstance(doc, dict) else None
+    if not isinstance(cols, list) or not cols:
+      continue
+    names = [c if isinstance(c, str) else str(c.get("name", "")) for c in cols if isinstance(c, (str, dict))]
+    notes = doc.get("notes") if isinstance(doc.get("notes"), dict) else {}
+    for c in cols:
+      if isinstance(c, dict) and c.get("name") and isinstance(c.get("enum"), list):
+        notes = dict(notes, **{c["name"]: " | ".join(map(str, c["enum"]))})
+    vocab = {}
+    for col, note in notes.items():
+      parts = [x.strip() for x in str(note).split("|")]
+      if len(parts) >= 2 and all(re.fullmatch(r"[A-Za-z0-9_\-]{1,40}", x) for x in parts):
+        vocab[col] = parts
+    return t, [n for n in names if n], vocab
+  return "", [], {}
+
+
+def against_column_schema(path: str, r: dict, templates: list[str]) -> None:
+  import csv
+
+  t, cols, vocab = column_schema(path, templates)
+  if not cols:
+    return
+  try:
+    rows = list(csv.reader(open(path, errors="replace", newline="")))
+  except OSError:
+    return
+  head = [c.strip() for c in (rows[0] if rows else [])]
+  r["info"].append(f"compared with the schema {os.path.basename(t)}")
+  if head != cols:
+    lost = [c for c in cols if c not in head]
+    extra = [c for c in head if c not in cols]
+    r["errors"].append(f"row 1 must be exactly the columns of {t}: {', '.join(cols)}."
+                       + (f" Missing: {', '.join(lost[:14])}." if lost else "")
+                       + (f" Not in the schema: {', '.join(extra[:8])}." if extra else "")
+                       + ("" if lost or extra else " The order differs.")
+                       + " Read the schema's notes for what each column holds and how many rows the table has")
+    return
+  for col, allowed in vocab.items():
+    i = head.index(col) if col in head else -1
+    bad = sorted({row[i].strip() for row in rows[1:] if i >= 0 and i < len(row) and row[i].strip()
+                  and row[i].strip() not in allowed})
+    if bad:
+      r["errors"].append(f"column {col}: values outside the schema's list ({' | '.join(allowed)}): "
+                         + ", ".join(bad[:6]))
+
+
 def json_keys(node, prefix: str = "", depth: int = 0) -> list:
   """Key paths of a JSON value: a.b for objects, a[].b for the objects of a list (first element), three levels."""
   out = []
@@ -1630,6 +1847,78 @@ def json_keys(node, prefix: str = "", depth: int = 0) -> list:
   return out
 
 
+PLACEHOLDER_KEY_RE = re.compile(r"[<>{}]|\.\.\.")
+ENUM_RE = re.compile(r"[A-Za-z0-9_\-]{1,40}(\|[A-Za-z0-9_\-]{1,40})+")
+
+
+def shape_errors(example, mine, path: str = "", out: list | None = None) -> list:
+  """Where a JSON value departs from the shape of an example: missing keys, entries under a placeholder key
+  (<ID>) that lack the example's keys, values outside an 'A|B|C' list, null or text where the example has a
+  number. At most 14 findings."""
+  out = [] if out is None else out
+  if len(out) >= 14:
+    return out
+  here = path or "(top level)"
+  if isinstance(example, dict):
+    if not isinstance(mine, dict):
+      out.append(f"{here}: an object with the keys {', '.join(list(example)[:8])} is expected")
+      return out
+    for k, v in example.items():
+      wild = bool(PLACEHOLDER_KEY_RE.search(str(k))) or (len(example) == 1 and re.search(r"\d", str(k)))
+      if wild:
+        if not mine and isinstance(v, dict):
+          out.append(f"{here}: no entries (one per {k} is expected)")
+        for mk, mv in list(mine.items())[:3]:
+          shape_errors(v, mv, f"{path}.{mk}" if path else str(mk), out)
+      elif k not in mine:
+        out.append(f"{path}.{k}" if path else str(k))
+      else:
+        shape_errors(v, mine[k], f"{path}.{k}" if path else str(k), out)
+  elif isinstance(example, list):
+    if not isinstance(mine, list):
+      out.append(f"{here}: a list is expected")
+    elif example and isinstance(example[0], dict):
+      for i, item in enumerate(mine[:3]):
+        shape_errors(example[0], item, f"{path}[{i}]", out)
+  elif isinstance(example, str) and ENUM_RE.fullmatch(example.strip()):
+    if str(mine) not in example.strip().split("|"):
+      out.append(f"{here}: {str(mine)[:30]!r} is not one of {example.strip()}")
+  elif isinstance(example, (int, float)) and not isinstance(example, bool):
+    if mine is None or isinstance(mine, (str, dict, list)):
+      out.append(f"{here}: a number is expected, found {str(mine)[:30]!r}")
+  return out
+
+
+def doc_json_shapes(roots: list[str], skip: list[str]) -> dict:
+  """{file name: (document, example)} for JSON files whose shape an input document gives as a fenced example
+  right after naming the file."""
+  out = {}
+  skip_real = [os.path.realpath(x) for x in skip]
+  seen = 0
+  for root in roots:
+    for dirpath, dirnames, filenames in os.walk(root):
+      dirnames[:] = [d for d in dirnames if d not in NOISE_DIRS and d not in ("output", "outputs", "submission")]
+      for f in sorted(filenames):
+        p = os.path.join(dirpath, f)
+        if not f.lower().endswith((".md", ".txt")) or any(os.path.realpath(p).startswith(x) for x in skip_real):
+          continue
+        seen += 1
+        try:
+          if seen > 400 or os.path.getsize(p) > 1_000_000:
+            continue
+          text = open(p, errors="replace").read()
+        except OSError:
+          continue
+        for m in re.finditer(r"([\w\-]+\.json)`?[^`]{0,300}?```(?:json)?\s*\n(.*?)```", text, re.S):
+          try:
+            example = json.loads(m.group(2))
+          except ValueError:
+            continue
+          if isinstance(example, (dict, list)) and example:
+            out.setdefault(m.group(1).lower(), (p, example))
+  return out
+
+
 def dxf_layers(path: str) -> list:
   text = open(path, errors="replace").read(20_000_000)
   i = text.find("\nLAYER")
@@ -1640,6 +1929,22 @@ def dxf_layers(path: str) -> list:
   return [n.strip() for n in names if n.strip() and n.strip() != "0"]
 
 
+def json_shape(path: str, r: dict, source: str, example, kind: str) -> None:
+  try:
+    mine = json.load(open(path, errors="replace"))
+  except (OSError, ValueError):
+    return
+  lost = shape_errors(example, mine)
+  keys = [x for x in lost if ":" not in x]
+  other = [x for x in lost if ":" in x]
+  if keys:
+    r["errors"].append(f"keys of the {kind} {source} are missing: {', '.join(keys[:14])}. A reader of this file looks"
+                       f" the values up under exactly these keys: keep the {kind}'s structure and put your values in it")
+  if other:
+    r["errors"].append(f"values that do not fit the {kind} {source}: " + "; ".join(other[:8]))
+  r["info"].append(f"compared with the {kind} {os.path.basename(source)}")
+
+
 def against_named_template(path: str, r: dict, templates: list[str]) -> None:
   """A delivered .json, .dxf or .csv against the shipped template of the same name: keys, layers, header columns."""
   t = template_for(path, templates)
@@ -1648,15 +1953,7 @@ def against_named_template(path: str, r: dict, templates: list[str]) -> None:
   ext, name = os.path.splitext(path)[1].lower(), os.path.basename(t)
   try:
     if ext == ".json":
-      want, have = json_keys(json.load(open(t, errors="replace"))), None
-      have = set(json_keys(json.load(open(path, errors="replace"))))
-      lost = [k for k in want if k not in have and not any(k.startswith(x + ".") or k.startswith(x + "[].")
-                                                           for x in want if x not in have and x != k)]
-      if lost:
-        r["errors"].append(f"keys of the template {t} are missing: {', '.join(lost[:14])}"
-                           + (f" (+{len(lost) - 14} more)" if len(lost) > 14 else "")
-                           + ". A reader of this file looks the values up under exactly these keys: keep the template's"
-                             " structure and put your values in it")
+      json_shape(path, r, t, json.load(open(t, errors="replace")), "template")
     elif ext == ".dxf":
       want, have = dxf_layers(t), {x.lower() for x in dxf_layers(path)}
       lost = [x for x in want if x.lower() not in have]
@@ -1683,7 +1980,12 @@ def template_notes(roots: list[str]) -> list[str]:
     ext, what = os.path.splitext(t)[1].lower(), ""
     try:
       if ext == ".json":
-        what = "keys: " + ", ".join(k for k in json_keys(json.load(open(t, errors="replace"))) if "." not in k)[:300]
+        doc = json.load(open(t, errors="replace"))
+        if isinstance(doc, dict) and isinstance(doc.get("columns"), list):
+          what = ("schema of a table: row 1 must be exactly " + ", ".join(
+              c if isinstance(c, str) else str(c.get("name", "")) for c in doc["columns"]))[:500]
+        else:
+          what = "keys: " + ", ".join(k for k in json_keys(doc) if "." not in k)[:300]
       elif ext == ".dxf":
         what = "layers: " + ", ".join(dxf_layers(t))[:300]
       elif ext == ".csv":
@@ -1695,6 +1997,20 @@ def template_notes(roots: list[str]) -> list[str]:
     except Exception:  # pylint: disable=broad-except
       what = ""
     rows.append(f"TEMPLATE {t}  ({what})" if what else f"TEMPLATE {t}")
+  try:
+    for name, (doc, example) in list(doc_json_shapes(roots, []).items())[:6]:
+      keys = ", ".join(list(example)[:10]) if isinstance(example, dict) else "a list"
+      rows.append(f"SHAPE {name}: {doc} gives this file's exact JSON structure as an example (top-level keys: {keys});"
+                  " keep every key, nesting and value type of that example")
+  except Exception:  # pylint: disable=broad-except
+    pass
+  try:
+    for p in example_ifcs(roots, [])[:2]:
+      if not re.search(r"(^|/)(output|outputs|submission|deliverables?)/", p[len(roots[0]):]):
+        rows.append(f"EXAMPLE {p}  (a valid IFC file: when you write IFC text yourself, copy its line for each entity"
+                    " type, with the same number of arguments, and change the values)")
+  except Exception:  # pylint: disable=broad-except
+    pass
   return rows
 
 
@@ -1760,6 +2076,15 @@ def check_paths(paths: list[str], roots: list[str]) -> dict:
       named.extend(named_templates(roots, paths) if roots else [])
     return named
 
+  shapes: dict = {}
+  shapes_loaded = [False]
+
+  def get_shapes():
+    if not shapes_loaded[0]:
+      shapes_loaded[0] = True
+      shapes.update(doc_json_shapes(roots, paths) if roots else {})
+    return shapes
+
   def one(path, label, inputs, skip):
     r = {"path": label, "errors": [], "warnings": [], "info": []}
     if not os.path.exists(path):
@@ -1781,6 +2106,14 @@ def check_paths(paths: list[str], roots: list[str]) -> dict:
       against_template(r, get_templates())
     if roots and path.lower().endswith((".json", ".dxf", ".csv")) and not r["errors"]:
       against_named_template(path, r, get_named())
+    if roots and path.lower().endswith(".csv"):
+      against_column_schema(path, r, get_named())
+    if roots and path.lower().endswith(".json") and not any("compared with the template" in x for x in r["info"]):
+      shape = get_shapes().get(os.path.basename(path).lower())
+      if shape:
+        json_shape(path, r, shape[0], shape[1], "example")
+    if roots and path.lower().endswith(".ifc"):
+      against_example_ifc(path, r, example_ifcs(roots, paths))
     if path.endswith(".py") and "!" not in label and not r["errors"]:
       import_check(path, r)
       if not r["errors"] and RUN_PY and is_generator(path):

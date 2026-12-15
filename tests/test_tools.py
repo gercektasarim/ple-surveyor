@@ -430,7 +430,7 @@ def test_check_compares_json_and_dxf_with_the_shipped_templates(ws):
   (work / "templates" / "plan_template.dxf").write_text(head + layer.format("S-DECK") + layer.format("S-CHORD") + tail)
   (work / "out" / "plan.dxf").write_text(head + layer.format("S-DECK") + tail)
   out = tool("check", work / "out" / "design_record.json", work / "out" / "plan.dxf", "--roots", work, home=ws["home"])
-  assert "keys of the template" in out and "sfrs, basis.R, zones[].gage" in out and "case id" not in out
+  assert "keys of the template" in out and "sfrs, basis.R, zones[0].gage" in out and "case id" not in out
   assert "layers of the template" in out and "S-CHORD" in out
   (work / "out" / "design_record.json").write_text(
       json.dumps({"sfrs": "A", "basis": {"sds": 1.0, "R": 5}, "zones": [{"id": "Z1", "gage": 20}], "extra": 1,
@@ -454,3 +454,32 @@ def test_check_ifc_text_scan_reports_step_syntax_and_accepts_a_model_of_building
   out = tool("check", p, home=ws["home"])
   assert "typed values are written as quoted text" in out and "enumeration values are quoted" in out
   assert "not defined (#18, #130)" in out and "drops every entity after it" in out
+
+
+@pytest.mark.feature("checks")
+def test_check_uses_schemas_examples_and_example_models_the_task_ships(ws):
+  work = ws["work"]
+  (work / "templates").mkdir(exist_ok=True)
+  (work / "docs").mkdir()
+  (work / "out").mkdir(exist_ok=True)
+  (work / "templates" / "log.schema.json").write_text(json.dumps(
+      {"columns": ["PACKAGE", "SHEET", "ACTION"], "notes": {"ACTION": "ADD | REVISE | NONE"}}))
+  (work / "out" / "log.csv").write_text("SHEET,STATUS\nS-101,ok\n")
+  (work / "docs" / "standard.md").write_text(
+      "The parameter file is named `geometry.json` with this shape:\n\n```json\n"
+      '{"project": {"cost": 0.0}, "pads": {"<PAD-ID>": {"depth_in": 0, "stratum": "I|II|III"}}}\n```\n')
+  (work / "out" / "geometry.json").write_text(json.dumps({"project": {}, "pads": {"P1": {"depth_in": None, "stratum": "Stratum I"}}}))
+  line = ("ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n"
+          "#2=IFCUNITASSIGNMENT((#1));\n#3=IFCPROJECT('2O2Fr$t4X7Zf8NOew3FLOH',$,'P',$,$,$,$,$,#2);\n"
+          "#4=IFCBUILDING('2O2Fr$t4X7Zf8NOew3FLOI',$,'B',$,$,$,$,$,$,$,$,$);\n{}ENDSEC;\nEND-ISO-10303-21;\n")
+  (work / "docs" / "example.ifc").write_text(line.format("".join(f"#{i}=IFCBUILDING('2O2Fr$t4X7Zf8NOew3FLO{i}',$,'C',$,$,$,$,$,$,$,$,$);\n" for i in range(5, 12))))
+  (work / "out" / "model.ifc").write_text(line.replace("$,$,$,$,$,#2", "$,$,$,$,$").replace("$,'B',$,$,$,$,$,$,$,$,$", "$,'B',$").format(""))
+  out = tool("check", work / "out" / "log.csv", work / "out" / "geometry.json", work / "out" / "model.ifc", "--roots", work,
+             home=ws["home"])
+  assert "row 1 must be exactly the columns" in out and "Missing: PACKAGE, ACTION" in out
+  assert "keys of the example" in out and "project.cost" in out
+  assert "is not one of I|II|III" in out and "a number is expected" in out
+  assert "IFCPROJECT (#3) has 8, the example has 9" in out and "IFCBUILDING (#4) has 4, the example has 12" in out
+  (work / "out" / "log.csv").write_text("PACKAGE,SHEET,ACTION\nA,S-101,DELETE\n")
+  out = tool("check", work / "out" / "log.csv", "--roots", work, home=ws["home"])
+  assert "column ACTION: values outside the schema's list" in out and "DELETE" in out
