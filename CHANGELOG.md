@@ -18,8 +18,11 @@ grader score it; grader source was never read). Each cause became a generic chec
   document gives right after naming the file (keys, placeholder keys, `A|B|C` values, numbers). Listed as `SHAPE`.
 - `against_instruction_keys`: keys listed in a table of the task text (first column of code-quoted keys) must
   appear in the deliverables; a table found only in part is an error.
-- `self_clash`: model extent and overlapping element pairs from world bounding boxes; when most pairs overlap it is
-  reported as a unit or placement fault.
+- `ifcrecipe` gained `bar()`, a horizontal run extruded along its local Z with a turned placement; the fallback
+  where rules now include the extrusion direction and depth of `IfcExtrudedAreaSolid`.
+- `self_clash`: model extent and overlapping element pairs from world bounding boxes; an overlap is an error (the counts matched the
+  official clash count on three models: 13 366, 26, 0); when most pairs overlap it is reported as a unit or
+  placement fault.
 
 ## Scan of every failing task (14 Dec 2026)
 - Scan: grader output of our own runs for all 17 tasks (f1, f3, e4-e8a). Three causes that a file check can catch:

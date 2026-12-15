@@ -1266,9 +1266,10 @@ def self_clash(f, r: dict, tol: float = 0.002, limit: int = 1500) -> None:
                          " written into the file are in the PROJECT length unit (millimetres in a millimetre model);"
                          " only matrices passed to geometry.edit_object_placement are metres. First pairs: " + shown)
     else:
-      r["warnings"].append(f"{len(pairs)} element pairs overlap by more than {tol * 1000:.0f} mm on all three axes"
-                           " (bounding boxes; touching faces are not counted). A clash check counts these: move one"
-                           " of each pair to a free level or offset, or shorten it at the crossing. First pairs: "
+      r["errors"].append(f"{len(pairs)} element pairs overlap by more than {tol * 1000:.0f} mm on all three axes"
+                           " (bounding boxes; touching faces are not counted). A clash check counts these, two"
+                           " runs of one service at a corner or tee included: end one at the other's face, move it"
+                           " one section height up or down, or offset it. First pairs: "
                            + shown)
   except Exception:  # pylint: disable=broad-except
     return
@@ -1305,6 +1306,16 @@ def basic_where_rules(f) -> list:
       if not typed:
         out.append({"message": "PredefinedType USERDEFINED without ObjectType",
                     "attribute": f"{e.is_a()}.CorrectPredefinedType", "instance": str(e)})
+  for x in f.by_type("IfcExtrudedAreaSolid"):
+    try:
+      ratios = list(x.ExtrudedDirection.DirectionRatios)
+      if len(ratios) < 3 or abs(float(ratios[2])) < 1e-9:
+        out.append({"message": "IfcDotProduct(IfcDirection([0,0,1]), self.ExtrudedDirection) != 0.0",
+                    "attribute": "IfcExtrudedAreaSolid.ValidExtrusionDirection", "instance": str(x)})
+      if float(x.Depth) <= 0:
+        out.append({"message": "Depth > 0", "attribute": "IfcExtrudedAreaSolid.Depth", "instance": str(x)})
+    except Exception:  # pylint: disable=broad-except
+      continue
   return out
 
 
@@ -1341,7 +1352,35 @@ def box(ifc_class, name, cx, cy, z0, dx, dy, dz, predefined_type="", object_type
     run("spatial.assign_container", f, products=[el], relating_structure=storey)
     return el
 
+def bar(ifc_class, name, start, end, width, height, predefined_type="", object_type=None):
+    """A straight horizontal run (mm) from start (x, y, z) to end, z = its centre line. An extrusion must not lie
+    in its own profile plane, so the solid is always extruded along its local Z and the PLACEMENT is turned so
+    that local Z points along the run; never write ExtrudedDirection (1,0,0) or (0,1,0)."""
+    el = run("root.create_entity", f, ifc_class=ifc_class, name=name, predefined_type=predefined_type)
+    if object_type:
+        el.ObjectType = object_type
+    a, b = numpy.array(start, float), numpy.array(end, float)
+    length = float(numpy.linalg.norm(b - a))
+    z = (b - a) / length                         # local Z: along the run
+    x = numpy.cross((0.0, 0.0, 1.0), z)          # local X: horizontal, across the run (profile XDim = width)
+    x = x / numpy.linalg.norm(x)
+    y = numpy.cross(z, x)                        # local Y: vertical (profile YDim = height)
+    profile = f.create_entity("IfcRectangleProfileDef", ProfileType="AREA", XDim=float(width), YDim=float(height))
+    solid = f.create_entity("IfcExtrudedAreaSolid", SweptArea=profile, Depth=length,
+                            ExtrudedDirection=f.create_entity("IfcDirection", DirectionRatios=(0.0, 0.0, 1.0)))
+    rep = f.create_entity("IfcShapeRepresentation", ContextOfItems=body, RepresentationIdentifier="Body",
+                          RepresentationType="SweptSolid", Items=[solid])
+    run("geometry.assign_representation", f, product=el, representation=rep)
+    m = numpy.eye(4)
+    m[:3, 0], m[:3, 1], m[:3, 2], m[:3, 3] = x, y, z, a / 1000.0
+    run("geometry.edit_object_placement", f, product=el, matrix=m)
+    run("spatial.assign_container", f, products=[el], relating_structure=storey)
+    return el
+# Two runs of one service that meet at a corner or a tee must not share volume: end one at the other's face, or put
+# it one section height above. Runs butted end to end, and faces that only touch, are not clashes.
+
 col = box("IfcColumn", "C1", 1000, 2000, 0, 400, 400, 3000)
+tray = bar("IfcCableCarrierSegment", "T1", (0, 500, 2600), (6000, 500, 2600), 300, 100)
 pset = run("pset.add_pset", f, product=col, name="Pset_Example")
 run("pset.edit_pset", f, pset=pset, properties={"Mark": "C1"})
 f.write("model.ifc")
@@ -1445,6 +1484,10 @@ def schema_errors(f, r: dict) -> None:
     hints.append("GlobalId: use ifcopenshell.api root.create_entity, or pass GlobalId=ifcopenshell.guid.new()")
   if "HasObjectName" in words:
     hints.append("every IfcBuildingElementProxy needs a Name (root.create_entity(..., name='...'), or el.Name = '...')")
+  if "ExtrudedDirection" in " ".join(sample.values()) or "ValidExtrusionDirection" in words:
+    hints.append("an IfcExtrudedAreaSolid must be extruded out of its profile plane: keep ExtrudedDirection (0,0,1)"
+                 " with Depth = the run length, and turn the element's placement so that its local Z points along"
+                 " the run (function bar() in `ifcrecipe`)")
   if "CorrectPredefinedType" in words:
     hints.append("PredefinedType USERDEFINED needs ObjectType set on the element (or on its type object)")
   if any(a.endswith(".HasProperties") for (_, a), _ in top):
