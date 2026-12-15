@@ -483,3 +483,17 @@ def test_check_uses_schemas_examples_and_example_models_the_task_ships(ws):
   (work / "out" / "log.csv").write_text("PACKAGE,SHEET,ACTION\nA,S-101,DELETE\n")
   out = tool("check", work / "out" / "log.csv", "--roots", work, home=ws["home"])
   assert "column ACTION: values outside the schema's list" in out and "DELETE" in out
+
+
+@pytest.mark.feature("checks")
+def test_keys_of_the_task_text_tables_must_appear_in_the_deliverables(tmp_path):
+  import ple_tools
+
+  (tmp_path / "instruction.md").write_text(
+      "Schedule:\n\n| plant row key | meaning | unit |\n|---|---|---|\n| `CELLS` | cells | - |\n| `GPMTOTAL` | flow | gpm |\n"
+      "| `COC` | cycles | - |\n\nOther:\n\n| file | note |\n|---|---|\n| `a.csv` | x |\n")
+  (tmp_path / "plan.dxf").write_text("0\nTEXT\n1\nCELLS=4\n1\nGPMTOTAL=900\n")
+  r = ple_tools.against_instruction_keys([str(tmp_path / "plan.dxf")], str(tmp_path / "instruction.md"))
+  assert len(r["errors"]) == 1 and "Missing: COC" in r["errors"][0]
+  (tmp_path / "plan.dxf").write_text("CELLS=4 GPMTOTAL=900 COC=5")
+  assert not ple_tools.against_instruction_keys([str(tmp_path / "plan.dxf")], str(tmp_path / "instruction.md"))["errors"]

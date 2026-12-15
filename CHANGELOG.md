@@ -16,6 +16,8 @@ grader score it; grader source was never read). Each cause became a generic chec
   give a column's vocabulary). The survey lists the schema's columns.
 - `doc_json_shapes` / `shape_errors`: a JSON deliverable is compared with a fenced JSON example that an input
   document gives right after naming the file (keys, placeholder keys, `A|B|C` values, numbers). Listed as `SHAPE`.
+- `against_instruction_keys`: keys listed in a table of the task text (first column of code-quoted keys) must
+  appear in the deliverables; a table found only in part is an error.
 - `self_clash`: model extent and overlapping element pairs from world bounding boxes; when most pairs overlap it is
   reported as a unit or placement fault.
 

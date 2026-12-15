@@ -2053,6 +2053,76 @@ def stale_members(zip_path: str, members: list) -> list[str]:
   return out
 
 
+def instruction_key_tables(text: str) -> list:
+  """[(header of the first column, [keys])] for tables in the task text whose first column is a list of code-quoted
+  keys (`KEY`): the task's own schema of what a deliverable must carry."""
+  out, head, keys = [], "", []
+  for line in text.splitlines() + [""]:
+    cells = [c.strip() for c in line.strip().strip("|").split("|")] if line.strip().startswith("|") else None
+    if cells is None:
+      if len(keys) >= 3:
+        out.append((head, keys))
+      head, keys = "", []
+      continue
+    first = cells[0]
+    if re.fullmatch(r":?-{2,}:?", first):
+      continue
+    m = re.fullmatch(r"`([A-Za-z][A-Za-z0-9_]{1,40})`", first)
+    if m:
+      keys.append(m.group(1))
+    elif not keys:
+      head = first
+    else:
+      keys = keys if len(keys) >= 3 else []
+  return [(h, k) for h, k in out if re.search(r"key|tag|attribute|parameter|field|column", h, re.I)]
+
+
+def deep_text(path: str, depth: int = 0) -> str:
+  """Lower-case text of a file, opening archives (zip, xlsx, docx) member by member."""
+  try:
+    data = open(path, "rb").read(30_000_000)
+  except OSError:
+    return ""
+
+  def unpack(blob: bytes, level: int) -> str:
+    if blob[:2] == b"PK" and level < 3:
+      try:
+        import io
+
+        with zipfile.ZipFile(io.BytesIO(blob)) as z:
+          return "\n".join(unpack(z.read(n), level + 1) for n in z.namelist()[:400] if not n.endswith("/"))
+      except Exception:  # pylint: disable=broad-except
+        return ""
+    return blob.decode("utf-8", "replace").lower()
+
+  return unpack(data, depth)
+
+
+def against_instruction_keys(paths: list[str], instruction: str) -> dict | None:
+  try:
+    tables = instruction_key_tables(open(instruction, errors="replace").read())
+  except OSError:
+    return None
+  if not tables:
+    return None
+  text = "\n".join(deep_text(p) for p in paths if os.path.isfile(p))
+  if not text.strip():
+    return None
+  r = {"path": "(key tables of the task text)", "errors": [], "warnings": [], "info": []}
+  for head, keys in tables:
+    lost = [k for k in keys if not re.search(r"(?<![a-z0-9_])" + re.escape(k.lower()) + r"(?![a-z0-9_])", text)]
+    r["info"].append(f"'{head}': {len(keys) - len(lost)} of {len(keys)} keys found in the deliverables")
+    if lost and len(lost) < len(keys):
+      r["errors"].append(f"the task text's table '{head}' lists {len(keys)} keys and the deliverables carry only"
+                         f" {len(keys) - len(lost)}. Missing: {', '.join(lost[:20])}. A reader of the deliverable"
+                         " stops at the first key it cannot find: write every key of the table, with a plain number"
+                         " where the table gives a unit")
+    elif lost:
+      r["warnings"].append(f"none of the {len(keys)} keys of the task text's table '{head}' appear in the deliverables"
+                           f" ({', '.join(lost[:8])} ...)")
+  return r
+
+
 def check_paths(paths: list[str], roots: list[str]) -> dict:
   import shutil
   import tempfile
@@ -2160,6 +2230,12 @@ def check_paths(paths: list[str], roots: list[str]) -> dict:
   inside = {os.path.basename(r["path"].split("!", 1)[1]) for r in results if "!" in r["path"]}
   results[:] = [r for r in results if "!" in r["path"] or os.path.basename(r["path"]) not in inside
                 or r["path"] not in paths or not any(x.lower().endswith(".zip") for x in paths)]
+  try:
+    extra = against_instruction_keys(paths, os.path.join(os.path.dirname(os.path.abspath(__file__)), "instruction.md"))
+    if extra and (extra["errors"] or extra["warnings"]):
+      results.append(extra)
+  except Exception:  # pylint: disable=broad-except
+    pass
   return {"files": results, "errors": sum(len(r["errors"]) for r in results),
           "warnings": sum(len(r["warnings"]) for r in results)}
 
