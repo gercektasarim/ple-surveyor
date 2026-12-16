@@ -1698,8 +1698,9 @@ def bar(ifc_class, name, start, end, width, height, predefined_type="", object_t
 # Name every element with the word the task text uses for it (a busway run "Busway A-1", a tray "Cable tray B-2", a
 # rack "Rack R03"), not a private abbreviation: a reader of the model sorts elements by class and by name.
 # Never build IfcLocalPlacement or IfcAxis2Placement3D by hand; geometry.edit_object_placement writes them.
-# Two runs of one service that meet at a corner or a tee must not share volume: end one at the other's face, or put
-# it one section height above. Runs butted end to end, and faces that only touch, are not clashes.
+# Two runs of one service that meet at a corner or a tee must not share volume: end the second run half the first
+# run's width plus about 15 mm short of the first run's centre line (a gap of a few mm still counts as joined), or
+# put it one section height above. Runs butted end to end, and faces that only touch, are not clashes.
 
 col = box("IfcColumn", "C1", 1000, 2000, 0, 400, 400, 3000)
 tray = bar("IfcCableCarrierSegment", "T1", (0, 500, 2600), (6000, 500, 2600), 300, 100)
