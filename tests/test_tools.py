@@ -497,3 +497,24 @@ def test_keys_of_the_task_text_tables_must_appear_in_the_deliverables(tmp_path):
   assert len(r["errors"]) == 1 and "Missing: COC" in r["errors"][0]
   (tmp_path / "plan.dxf").write_text("CELLS=4 GPMTOTAL=900 COC=5")
   assert not ple_tools.against_instruction_keys([str(tmp_path / "plan.dxf")], str(tmp_path / "instruction.md"))["errors"]
+
+
+@pytest.mark.feature("checks")
+def test_ifc_text_is_checked_against_the_schema_table_without_a_library():
+  import ple_tools
+
+  head = "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n"
+  body = ("#1=IFCDIRECTION((0.,0.,1.));\n#2=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,2.,3.);\n"
+          "#3=IFCEXTRUDEDAREASOLID(#2,$,#1,0.0);\n#4=IFCBUILDINGSTOREY('2O2Fr$t4X7Zf8NOew3FLOH',$,'S',$,$,$,$,$,$,4.0.);\n"
+          "#5=IFCBUILDING('2O2Fr$t4X7Zf8NOew3FLOI',$,'B',$);\n#6=IFCOUNITASSIGNMENT((#1));\n")
+  r = {"errors": [], "warnings": [], "info": []}
+  ple_tools.step_schema_check(head + body + "ENDSEC;\nEND-ISO-10303-21;\n", r)
+  text = " | ".join(r["errors"])
+  assert "malformed numbers" in text and "4.0." in text
+  assert "IFCBUILDING (#5) has 4, needs 12" in text
+  assert "did you mean IFCUNITASSIGNMENT" in text
+  assert "Depth 0.0" in text
+  r = {"errors": [], "warnings": [], "info": []}
+  good = body.replace("0.0);", "3.5);").replace("4.0.", "4.0").replace("$,'B',$", "$,'B',$,$,$,$,$,$,$,$,$").replace("IFCOUNIT", "IFCUNIT")
+  ple_tools.step_schema_check(head + good + "ENDSEC;\nEND-ISO-10303-21;\n", r)
+  assert not r["errors"], r["errors"]

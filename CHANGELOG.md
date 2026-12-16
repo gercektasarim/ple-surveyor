@@ -4,6 +4,18 @@ Every change that alters behaviour is measured before it becomes a default (anal
 `submission.yaml` change only with a decision recorded in analysis/benchmark_history.md (a gate ACCEPT, or
 an explicit user decision stating the gate result).
 
+## After run e10 (16 Dec 2026)
+
+Run e10 (six zero-score tasks, 4M tokens each) still scored 0 but moved four tasks one gate further. Fixes:
+
+- `step_schema_check` with an embedded table of argument counts and attribute names for IFC4, IFC2X3 and IFC4X3
+  (`IFC_ARITY_B85`): where no IFC library exists, a hand-written IFC file is checked for unknown entity types, wrong
+  argument counts, empty required attributes, malformed numbers (`4.0.`), zero or flat extrusions, and values of
+  another kind than the task's example IFC uses at that attribute.
+- `ifcrecipe`: name elements with the task's own words; never build placements by hand. Hint for `PlacementRelTo`.
+- The 4M cap of the test runs is not a product limit (the kit limits time only, `TOKEN_BUDGET=0` by default); the
+  next test runs use 8M per task.
+
 ## Checks learned from corrected deliverables (15 Dec 2026)
 
 Six zero-score tasks were worked by hand (a stronger model fixed the small model's deliverable and had the official
