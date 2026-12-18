@@ -4,6 +4,15 @@ Every change that alters behaviour is measured before it becomes a default (anal
 `submission.yaml` change only with a decision recorded in analysis/benchmark_history.md (a gate ACCEPT, or
 an explicit user decision stating the gate result).
 
+## After run e13 (18 Dec 2026)
+
+- `check` reads the numbered requirement tables of the input documents (first column a run of ids such as `E-01`,
+  under a header that speaks of requirements) and compares a delivered requirement register with them: an id the
+  register does not name is an error, with the advice to file one row per id with the id in the first column.
+  The survey lists such a table as `REQUIREMENT IDS`. Reason: in run e13 the device-takeoff register met 7 of 23
+  clauses and named none of them, so the grader counted all as uncited and the task scored 0; the same files with
+  only the ids added to the register score 0.122.
+
 ## After run e10 (16 Dec 2026)
 
 Run e10 (six zero-score tasks, 4M tokens each) still scored 0 but moved four tasks one gate further. Fixes:

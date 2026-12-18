@@ -500,6 +500,30 @@ def test_keys_of_the_task_text_tables_must_appear_in_the_deliverables(tmp_path):
 
 
 @pytest.mark.feature("checks")
+def test_a_register_must_name_the_numbered_requirements_of_the_input_documents(tmp_path):
+  import ple_tools
+
+  root = tmp_path / "in"
+  (root / "criteria").mkdir(parents=True)
+  ids = [f"E-{n:02d}" for n in range(1, 10)]
+  (root / "criteria" / "manual.md").write_text(
+      "| | convention | source |\n|---|---|---|\n" + "".join(f"| **C{n}** | x | y |\n" for n in range(1, 10))
+      + "\n| id | | requirement | source |\n|---|---|---|---|\n" + "".join(f"| **{i}** | HARD | shall | doc |\n" for i in ids))
+  tables = ple_tools.clause_id_tables([str(root)], [])
+  assert [t[1] for t in tables] == [ids]
+  out = tmp_path / "out"
+  out.mkdir()
+  reg = out / "register.csv"
+  reg.write_text("family,document,clause,value,how\nCounting,manual.md,C1,1,x\nE-01,manual.md,5,1,x\n")
+  r = ple_tools.against_clause_ids([str(reg)], [str(root)])
+  assert len(r["errors"]) == 1 and "names 1 of them" in r["errors"][0] and "E-02" in r["errors"][0]
+  reg.write_text("family,document,clause,value,how\n" + "".join(f"{i},manual.md,5,1,x\n" for i in ids))
+  assert ple_tools.against_clause_ids([str(reg)], [str(root)]) is None
+  (out / "notes.csv").write_text("a,b\n1,2\n")
+  assert ple_tools.against_clause_ids([str(out / "notes.csv")], [str(tmp_path / "none")]) is None
+
+
+@pytest.mark.feature("checks")
 def test_ifc_text_is_checked_against_the_schema_table_without_a_library():
   import ple_tools
 

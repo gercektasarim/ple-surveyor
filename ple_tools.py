@@ -2376,6 +2376,13 @@ def template_notes(roots: list[str]) -> list[str]:
   except Exception:  # pylint: disable=broad-except
     pass
   try:
+    for doc, ids in clause_id_tables(roots, [])[:3]:
+      rows.append(f"REQUIREMENT IDS {doc}: numbers {len(ids)} requirements ({id_span(ids)}); a requirement register"
+                  " carries one row per id, with the id itself in the row's first column, and a basis or report"
+                  " names the id beside what it states for it")
+  except Exception:  # pylint: disable=broad-except
+    pass
+  try:
     for p in example_ifcs(roots, [])[:2]:
       if not re.search(r"(^|/)(output|outputs|submission|deliverables?)/", p[len(roots[0]):]):
         rows.append(f"EXAMPLE {p}  (a valid IFC file: when you write IFC text yourself, copy its line for each entity"
@@ -2492,6 +2499,72 @@ def against_instruction_keys(paths: list[str], instruction: str) -> dict | None:
       r["warnings"].append(f"none of the {len(keys)} keys of the task text's table '{head}' appear in the deliverables"
                            f" ({', '.join(lost[:8])} ...)")
   return r
+
+
+def clause_id_tables(roots: list[str], skip: list[str]) -> list:
+  """[(document, [ids])] for tables in the input documents whose first column is a run of requirement ids (E-01, R12,
+  CR-3a ...) under a header that speaks of requirements: the list a requirement register is read against."""
+  out, seen = [], 0
+  gone = {os.path.abspath(x) for x in skip}
+  for root in roots:
+    for dirpath, dirnames, filenames in os.walk(root):
+      dirnames[:] = [d for d in sorted(dirnames) if d.lower() not in ("output", "outputs", "submission", "deliverables")
+                     and not d.startswith(".")]
+      for f in sorted(filenames):
+        full = os.path.join(dirpath, f)
+        if not f.lower().endswith((".md", ".txt")) or os.path.abspath(full) in gone:
+          continue
+        seen += 1
+        if seen > 400:
+          return out
+        try:
+          if os.path.getsize(full) > 400_000:
+            continue
+          text = open(full, errors="replace").read()
+        except OSError:
+          continue
+        head, ids = "", []
+        for line in text.splitlines() + [""]:
+          cells = [c.strip() for c in line.strip().strip("|").split("|")] if line.strip().startswith("|") else None
+          if cells is None:
+            if len(ids) >= 8 and re.search(r"requirement|criteri|clause|rule|constraint|check", head, re.I):
+              out.append((full, ids))
+            head, ids = "", []
+            continue
+          if re.fullmatch(r":?-{2,}:?", cells[0]):
+            continue
+          m = re.fullmatch(r"\*{0,2}`?([A-Z]{1,5}-?\d{1,3}[a-z]?)`?\*{0,2}", cells[0])
+          if m and m.group(1) not in ids:
+            ids.append(m.group(1))
+          elif not ids:
+            head = " ".join(cells)
+  return out
+
+
+def id_span(ids: list[str]) -> str:
+  return f"{ids[0]} ... {ids[-1]}" if len(ids) > 2 else ", ".join(ids)
+
+
+def against_clause_ids(paths: list[str], roots: list[str]) -> dict | None:
+  """A delivered requirement register against the numbered requirement tables of the input documents."""
+  registers = find_registers(paths)
+  tables = clause_id_tables(roots, paths) if registers else []
+  if not tables:
+    return None
+  r = {"path": "(requirement ids of the input documents)", "errors": [], "warnings": [], "info": []}
+  for label, _, rows in registers[:3]:
+    text = "\n".join(" | ".join(row.values()) for row in rows)
+    for doc, ids in tables[:4]:
+      lost = [i for i in ids if not re.search(r"(?<![A-Za-z0-9])" + re.escape(i) + r"(?![A-Za-z0-9])", text)]
+      r["info"].append(f"{os.path.basename(label)}: names {len(ids) - len(lost)} of the {len(ids)} ids of"
+                       f" {os.path.basename(doc)}")
+      if lost:
+        r["errors"].append(f"{os.path.basename(doc)} numbers its requirements ({id_span(ids)}, {len(ids)} ids) and the"
+                           f" register {os.path.basename(label)} names {len(ids) - len(lost)} of them in {len(rows)}"
+                           f" rows. Missing: {', '.join(lost[:30])}. A requirement that is met but not named by its id"
+                           " counts as not cited: file one row per id, with the id itself (e.g. " + ids[0] + ") in the"
+                           " row's first column, and the document and clause it was met against in their columns")
+  return r if r["errors"] else None
 
 
 def check_paths(paths: list[str], roots: list[str]) -> dict:
@@ -2611,6 +2684,12 @@ def check_paths(paths: list[str], roots: list[str]) -> dict:
   try:
     extra = against_instruction_keys(paths, os.path.join(os.path.dirname(os.path.abspath(__file__)), "instruction.md"))
     if extra and (extra["errors"] or extra["warnings"]):
+      results.append(extra)
+  except Exception:  # pylint: disable=broad-except
+    pass
+  try:
+    extra = against_clause_ids(paths, roots) if roots else None
+    if extra:
       results.append(extra)
   except Exception:  # pylint: disable=broad-except
     pass
