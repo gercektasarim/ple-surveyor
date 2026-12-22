@@ -1,0 +1,61 @@
+{
+  "_note": "USD per 1M tokens, list prices gathered 20 Nov 2026 from web sources (see _sources); verify before publishing. cache_read = price of cached input tokens.",
+  "gemini-3.8-flash": {
+    "input": 0.75,
+    "output": 3.75,
+    "cache_read": 0.075,
+    "note": "intro rate to 31 Dec 2026; 1.50/7.50 from 1 Jan 2027"
+  },
+  "gemini-4-argon": {
+    "input": 2.0,
+    "output": 10.0,
+    "cache_read": 0.1,
+    "note": "intro rate to 30 Nov 2026; 4/20 (cache 0.20) from 1 Dec 2026"
+  },
+  "gemini-3.1-pro-preview": {
+    "input": null,
+    "output": null,
+    "cache_read": null,
+    "note": "TBD"
+  },
+  "claude-opus-5-5": {
+    "input": 4.0,
+    "output": 20.0,
+    "cache_read": 0.2,
+    "note": "standard; batch 2/10"
+  },
+  "gpt-oss-120b": {
+    "input": 0.15,
+    "output": 0.6,
+    "cache_read": 0.15,
+    "note": "Vertex MaaS forum post; a calculator lists 0.09/0.36"
+  },
+  "glm-5.2": {
+    "input": 1.4,
+    "output": 4.4,
+    "cache_read": 1.4,
+    "note": "single third-party source"
+  },
+  "gemma-4-26b": {
+    "input": 0.07,
+    "output": 0.34,
+    "cache_read": 0.07,
+    "note": "third-party calculator"
+  },
+  "llama-4-maverick": {
+    "input": 0.35,
+    "output": 1.15,
+    "cache_read": 0.35,
+    "note": "Vertex marketplace listing; aggregator says 0.12/0.48"
+  },
+  "_sources": [
+    "https://ai.google.dev/pricing",
+    "https://apidog.com/blog/gemini-3-8-flash-pricing/",
+    "https://platform.claude.com/docs/en/about-claude/pricing",
+    "https://discuss.google.dev/t/now-ga-openais-gpt-oss-qwen3-models-on-vertex-ai-as-open-model-apis/253945",
+    "https://www.getmaxim.ai/bifrost/llm-cost-calculator/provider/vertex_ai/model/gpt-oss-120b-maas",
+    "https://cloudprice.net/models/providers/google_vertex_ai",
+    "https://www.sentisight.ai/gemini-4-argon-pricing-cost/",
+    "https://pricepertoken.com/pricing-page/model/google-gemini-4-argon"
+  ]
+}

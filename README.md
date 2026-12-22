@@ -130,3 +130,10 @@ round and a PASS without evidence). Each test belongs to a feature group; groups
 
 `serve.py` (server, tool loop, `solve()`), `harness.py` (entry module mapping the parts; `python harness.py` = serve.py),
 `engine.py` (pure decision logic), `ple_tools.py` (container helper), `taskbridge.py` (kit bridge), `LICENSE` (Apache-2.0).
+
+## Measurement files
+
+`analysis/` holds the run ledger (`ledger.jsonl`, one row per task run), the classifier, the regression gate, the
+figure script and the decision history (`benchmark_history.md`, `root_causes.md`). `scripts/` holds the run
+scripts and `profiles.json`, the named `PHASES` profiles. They expect the layout of the development machine (this
+repository as `harness/` beside a clone of the kit) and an OpenAI-compatible endpoint of your own.
