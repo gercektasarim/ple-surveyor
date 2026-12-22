@@ -81,6 +81,9 @@ ImportError. Commands: `tree`, `inspect`, `xlsx [--formulas]`, `docx`, `pdf [--p
 
 ## Settings (`env:` in `submission.yaml`)
 
+The submitted `submission.yaml` sets profile K2gg (every switch that the final dev runs used), `TOKEN_BUDGET` 4000000,
+`MAX_OUTPUT_TOKENS` 16000 and `COMPACT_AT_TOKENS` 40000. The table gives the code defaults when a variable is not set.
+
 | Variable | Default | Meaning |
 |---|---|---|
 | `PHASES` | `survey,index,spec,validate,pack,route,steps,plan,work,guard,register,autopath` (profile K2gp) | Which phases run |

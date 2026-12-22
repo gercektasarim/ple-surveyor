@@ -19,8 +19,9 @@ install: >-
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
 serve: /opt/harness/venv/bin/python {src}/serve.py
 env:
-  PHASES: "survey,index,spec,validate,pack,route,steps,plan,work,guard,register,autopath"
+  PHASES: "survey,index,spec,validate,pack,pack2,docmap,reqs,route,steps,plan,work,guard,register,autopath,autopack,draft,gate,early,ifc,verify,checks,recheck,snapshot,improve"
   VISION: "auto"
   MAX_FIX_ROUNDS: "2"
-  TOKEN_BUDGET: "1100000"
+  TOKEN_BUDGET: "4000000"
   MAX_OUTPUT_TOKENS: "16000"
+  COMPACT_AT_TOKENS: "40000"
